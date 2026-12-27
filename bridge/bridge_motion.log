@@ -1,0 +1,16 @@
+{"time_utc": "2026-12-25T23:08:45.973612+00:00", "action": "move_by", "payload": {"dx": 10}, "outcome": "refused_motion_disabled"}
+{"time_utc": "2026-12-25T23:08:45.974885+00:00", "action": "move_by", "payload": {"dx": 10}, "outcome": "refused_bad_api_key"}
+{"time_utc": "2026-12-25T23:08:45.975866+00:00", "action": "move_by", "payload": {"dx": 20, "dy": -10, "dz": 5, "speed_percent": 10}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:08:45.976867+00:00", "action": "move_by", "payload": {"dx": 51}, "outcome": "refused_step_cap_dx"}
+{"time_utc": "2026-12-25T23:08:45.977815+00:00", "action": "move_by", "payload": {"dx": 10, "speed_percent": 90}, "outcome": "refused_speed_cap"}
+{"time_utc": "2026-12-25T23:08:45.978777+00:00", "action": "home", "payload": {}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:08:45.978892+00:00", "action": "gripper", "payload": {"open": false}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:08:45.978952+00:00", "action": "stop", "payload": {}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:15:31.735981+00:00", "action": "move_by", "payload": {"dx": 10}, "outcome": "refused_motion_disabled"}
+{"time_utc": "2026-12-25T23:15:31.737066+00:00", "action": "move_by", "payload": {"dx": 10}, "outcome": "refused_bad_api_key"}
+{"time_utc": "2026-12-25T23:15:31.737855+00:00", "action": "move_by", "payload": {"dx": 20, "dy": -10, "dz": 5, "speed_percent": 10}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:15:31.738566+00:00", "action": "move_by", "payload": {"dx": 51}, "outcome": "refused_step_cap_dx"}
+{"time_utc": "2026-12-25T23:15:31.739216+00:00", "action": "move_by", "payload": {"dx": 10, "speed_percent": 90}, "outcome": "refused_speed_cap"}
+{"time_utc": "2026-12-25T23:15:31.739844+00:00", "action": "home", "payload": {}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:15:31.739910+00:00", "action": "gripper", "payload": {"open": false}, "outcome": "ok"}
+{"time_utc": "2026-12-25T23:15:31.739950+00:00", "action": "stop", "payload": {}, "outcome": "ok"}

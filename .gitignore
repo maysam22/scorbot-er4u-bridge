@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+calibration_sim.json
+points_library_sim.json
+session_log.txt

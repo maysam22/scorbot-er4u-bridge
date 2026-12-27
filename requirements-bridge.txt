@@ -1,0 +1,3 @@
+# Robot bridge (32-bit Python on Windows): standard library only.
+# Nothing to install. That is deliberate: the 32-bit Python that loads
+# USBC.dll stays clean and separate from the 64-bit vision API.
