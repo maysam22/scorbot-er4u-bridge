@@ -62,8 +62,10 @@ Console commands:
               edge, 98mm from the left, 115mm from the
               right), NOT a corner: GOTO corner1 raised
               +15mm, pen-up move to the square start
-              (+20mm X, -43mm Y), down 16mm to touch
-              (corner1 Z -1mm pressure), four 100mm sides
+              (+20mm X, -43mm Y), down 15mm to touch
+              (exactly corner1 Z, zero extra pressure -
+              the v33 -1mm pressure broke the pencil
+              lead), four 100mm sides
               (+X, +Y, -X, -Y), then lift 20mm. v37: the
               sides run as ONE continuous PATH (one
               MoveLinear per side, corners passed through
@@ -1082,7 +1084,10 @@ DRAW_TRAVEL_STEP_MM = 30    # per-step chunk for pen-up travel
 DRAW_START_DX_MM = 20       # square start S, relative to corner1
 DRAW_START_DY_MM = -43      # (corner1 is an interior sheet point)
 DRAW_RAISE_UM = 15000       # GOTO this far above corner1
-DRAW_TOUCH_DOWN_MM = 16     # 15mm back down + 1mm pressure
+DRAW_TOUCH_DOWN_MM = 15     # exactly back down to touch Z
+                            # (v41 audit: the v33 +1mm of
+                            # pressure broke the pencil lead
+                            # on 26 Dec; zero extra pressure)
 DRAW_LIFT_MM = 20           # lift after the last side
 
 
@@ -1123,8 +1128,10 @@ def draw_square(bridge, xyz_um, path_speed=10):
       1. GOTO corner1 with Z raised +15000 um (pen up).
       2. Pen-up MOVE to S, relative to corner1: +20mm in X
          (one step), then -43mm in Y (steps of -30, -13).
-      3. MOVE 0 0 -16 (mm): down to corner1 Z -1000 um, so
-         the pencil touches with 1mm of pressure.
+      3. MOVE 0 0 -15 (mm): down to exactly corner1 Z,
+         so the pencil touches with ZERO extra pressure
+         (v41 audit: the v33 -1mm pressure over the touch
+         Z broke the pencil lead on 26 Dec 2026).
       4. Four sides of 100mm (+X, +Y, -X, -Y) as ONE PATH
          (v37: one MoveLinear per side, corners passed
          through, constant feed at path_speed; the v32
@@ -1201,7 +1208,7 @@ def draw_square(bridge, xyz_um, path_speed=10):
         if position is None:
             return None
     print("DRAW: pencil down to the sheet "
-          "(touch, 1mm pressure)...")
+          "(touch, zero extra pressure)...")
     position = step(f"MOVE 0 0 {-DRAW_TOUCH_DOWN_MM}",
                     "touch down")
     if position is None:
