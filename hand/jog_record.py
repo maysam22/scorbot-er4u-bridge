@@ -1,4 +1,31 @@
-"""Keyboard jog + point recorder for the SCORBOT-ER 4u (v38).
+"""Keyboard jog + point recorder for the SCORBOT-ER 4u (v42).
+
+v42 (27 Dec 2026, commissioned after the first live calib
+session - Maysam: "don't forget that point; uniform and
+fast motion; fix calib; fix the code's mistakes"):
+  * Calib NEVER loses a touch again: every confirmed
+    touch is written to calibration_progress.json the
+    moment it is recorded (atomic replace), the file is
+    also written on any clean exit mid-calib, `calib`
+    offers to resume when a progress file exists, and
+    `calib resume` rebuilds the state after a restart or
+    crash. Corners may be taught in ANY order ('corner
+    <1-4>' picks the next one); every stored touch
+    carries its timestamp.
+  * Touch dialogue: 'u' raises the pencil 1mm and re-asks
+    (no record), 'a' aborts safely (lift 10mm, back to
+    the jog prompt - the program keeps running; in v41
+    the only escape, Ctrl-C, could kill the whole
+    program mid-touch).
+  * `speed <1-100>` changes the session speed at runtime
+    (native SPEED command) - no restart, no re-home.
+  * `gotoxyz X Y Z` (mm, absolute DLL frame): ONE smooth
+    MoveLinear at the session speed through the Python
+    safety box + the native v42 gate, instead of
+    staircases of small jog steps.
+  * Native probe v42: one mandatory motion-validation
+    gate for GOTO/JGOTO/PATH/MOVE + strict token parsing
+    (the converged Copilot/ChatGPT review findings).
 
 Pendant jogging failed on hardware on 26 Dec 2026 (robot homed,
 control on, still no motion), so this program jogs the robot
@@ -237,6 +264,7 @@ v39: the research-driven upgrade (docs/v39-research.md):
 """
 
 import argparse
+import json
 import os
 import queue
 import re
@@ -264,12 +292,16 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError, OSError):
         pass
 
-VERSION = "v41"
+VERSION = "v42"
 DEFAULT_PROBE = r"C:\Intelitek\SCORBASE\BIN\probe.exe"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LIBRARY = PACKAGE_ROOT / "points_library.json"
 SESSION_LOG = PACKAGE_ROOT / "session_log.txt"
 CALIBRATION_FILE = PACKAGE_ROOT / "calibration.json"  # v35
+CALIBRATION_PROGRESS_FILE = PACKAGE_ROOT / \
+    "calibration_progress.json"  # v42: crash-safe calib state
+SIM_CALIBRATION_PROGRESS_FILE = PACKAGE_ROOT / \
+    "calibration_progress_sim.json"  # v42
 PATH_PREVIEW_FILE = PACKAGE_ROOT / "path_preview.svg"  # v38
 SIM_CALIBRATION_FILE = PACKAGE_ROOT / "calibration_sim.json"
 SIM_LIBRARY_FILE = PACKAGE_ROOT / "points_library_sim.json"
@@ -339,6 +371,12 @@ Commands / فرمان‌ها:
   goto near1  رفتن مستقیم به نقطه ذخیره‌شده near1
            (absolute move to a saved point; unknown name
            lists the saved names)
+  gotoxyz 229.1 0 64.3  رفتن مستقیم به مختصات (میلی‌متر)
+           (v42: ONE smooth absolute MoveLinear to X Y Z
+           in mm, pitch/roll held; through the safety box
+           and the native gate - no staircase of jog steps)
+  speed 50  سرعت جلسه (v42: runtime speed 1-100 percent;
+           no restart and NO re-home needed)
   jgoto near1  رفتن مفصلی به نقطه (joint-interpolated
            travel to a saved point - smoother for long
            pen-up moves; never pen-down)
@@ -361,9 +399,21 @@ Commands / فرمان‌ها:
   calib    کالیبراسیون ورق: لمس هدایت‌شده هر ۴ گوشه، هر گوشه ۲ بار
            (guided sheet calibration: jog ~10mm above a
            corner, type 'calib', then 'touch' at each corner;
-           every corner is touched TWICE and averaged)
+           every corner is touched TWICE and averaged.
+           v42: every touch is saved to
+           calibration_progress.json IMMEDIATELY; corners
+           may be taught in any order - 'corner <1-4>'
+           picks which corner the next 'touch' belongs
+           to; if a progress file exists, 'calib' offers
+           to resume it)
+  calib resume  ادامه کالیبراسیون از فایل پیشرفت (v42:
+           rebuild calib state from calibration_progress
+           .json after a restart/crash - no touch is lost)
   touch    پایین آمدن پله‌ای تا لمس ورق (فقط حین calib)
-           (stepped touch, only during calib)
+           (stepped touch, only during calib; at the
+           prompt: y = touching, Enter = lower 1mm,
+           u = raise 1mm and ask again, a = abort the
+           touch safely - the program keeps running)
   draw2    کشیدن مربع در قاب کالیبره‌شده ورق (سریع بالا، آرام پایین)
            (draw in the calibrated sheet frame; needs calib;
            v38: shows a PATH PREVIEW first and asks for
@@ -1057,6 +1107,17 @@ def run_check(probe_path, library_path):
               f"{len(calib.get('warnings', []))} warning(s)")
         for problem in calib.get("problems", []):
             print(f"    problem: {problem}")
+    # v42: report any resumable calibration progress.
+    progress = load_calibration_progress()
+    if progress is not None and \
+            progress_touch_count(progress) > 0:
+        print(f"  calib progress     : "
+              f"{progress_touch_count(progress)}/8 touches "
+              f"stored ({progress.get('saved_at', '?')}), "
+              f"stage {progress.get('stage', 'corners')} - "
+              "'calib resume' in a session continues it")
+    else:
+        print("  calib progress     : none stored")
     print("CHECK DONE: " + ("setup looks ready."
                              if ok else
                              "problems found, see above."))
@@ -1314,6 +1375,12 @@ def guided_touch(bridge):
     ZERO extra pressure: the first confirmed step IS the
     touch point. Returns the MARK (xyz, joints) at the
     touch, or None. The pencil is lifted 10mm afterwards.
+
+    v42 answers at the prompt: 'y' confirms, Enter lowers,
+    'u' raises 1mm and re-asks (no record), 'a' aborts the
+    touch safely (lift 10mm, return None, program keeps
+    running). KeyboardInterrupt anywhere in the touch does
+    the same safe abort.
     """
     print("TOUCH: descending in steps; after each step tell "
           "me if the pencil touches the sheet.")
@@ -1349,20 +1416,84 @@ def guided_touch(bridge):
         print("TOUCH (sim): auto-confirm is ON at the "
               "synthetic sheet height; no prompt will be "
               "asked.")
-    while descended < TOUCH_MAX_DESCENT_MM:
-        step = TOUCH_STEPS_MM[min(step_index,
-                                  len(TOUCH_STEPS_MM) - 1)]
-        step_index += 1
-        position = _bridge_move(bridge, 0, 0, -step)
-        if position is None:
-            print("ERROR: no position reply during touch.")
-            return None
-        descended += step
-        if sim_touch_z is not None:
-            if position[2] <= sim_touch_z + 300:
-                print(f"TOUCH (sim): synthetic touch "
-                      f"confirmed at Z={position[2] / 1000:.1f}"
-                      f"mm after {descended}mm of descent.")
+    # v42: the whole descent runs under ONE KeyboardInterrupt
+    # guard. In v41 the interrupt was only caught around the
+    # prompt; a Ctrl-C that landed during a descent MOVE
+    # propagated out of main() and closed the whole program
+    # (it did exactly that in the first live calib session).
+    # Now any interrupt inside a touch aborts the TOUCH,
+    # lifts 10mm and returns None - the session keeps
+    # running.
+    try:
+        while descended < TOUCH_MAX_DESCENT_MM:
+            step = TOUCH_STEPS_MM[min(step_index,
+                                      len(TOUCH_STEPS_MM) - 1)]
+            step_index += 1
+            position = _bridge_move(bridge, 0, 0, -step)
+            if position is None:
+                print("ERROR: no position reply during touch.")
+                return None
+            descended += step
+            if sim_touch_z is not None:
+                if position[2] <= sim_touch_z + 300:
+                    print(f"TOUCH (sim): synthetic touch "
+                          f"confirmed at Z={position[2] / 1000:.1f}"
+                          f"mm after {descended}mm of descent.")
+                    bridge._drain(bridge.points)
+                    bridge._drain(bridge.failures)
+                    if not bridge.send("MARK"):
+                        return None
+                    result = bridge.wait_point()
+                    _bridge_move(bridge, 0, 0, 10)   # lift clear
+                    if result is None:
+                        print("ERROR: touch point was NOT "
+                              "recorded.")
+                    return result
+                continue
+            # v42 ask loop: 'u' raises 1mm and re-asks at the
+            # new height (no record, no further descent);
+            # 'a' aborts the touch safely. In v41 neither
+            # existed: one step too deep could not be undone
+            # inside the dialogue at all.
+            while True:
+                try:
+                    answer = _ask(
+                        f"  down {descended}mm total. "
+                        "Touching? y = yes, Enter = lower, "
+                        "u = up 1mm, a = abort: "
+                        ).strip().lower()
+                except EOFError:
+                    # v36: stdin closed (e.g. the SSH channel
+                    # ended) must never keep descending.
+                    print("\nTOUCH ABORTED: end of input; "
+                          "lifting 10mm.")
+                    _bridge_move(bridge, 0, 0, 10)
+                    return None
+                if answer == "u":
+                    if descended <= 0:
+                        print("  already at the touch start "
+                              "height; cannot raise further.")
+                        continue
+                    if _bridge_move(bridge, 0, 0, 1) is None:
+                        print("ERROR: no position reply "
+                              "during touch raise.")
+                        return None
+                    descended -= 1
+                    # Re-approach gently: from here the
+                    # descent continues in 1mm steps only.
+                    step_index = len(TOUCH_STEPS_MM)
+                    print(f"  raised 1mm (down {descended}mm "
+                          "total).")
+                    continue
+                if answer == "a":
+                    print("TOUCH ABORTED by operator ('a'); "
+                          "lifting 10mm. Nothing recorded - "
+                          "the program keeps running.")
+                    print("لمس لغو شد؛ برنامه ادامه دارد.")
+                    _bridge_move(bridge, 0, 0, 10)
+                    return None
+                break
+            if answer == "y":
                 bridge._drain(bridge.points)
                 bridge._drain(bridge.failures)
                 if not bridge.send("MARK"):
@@ -1370,40 +1501,257 @@ def guided_touch(bridge):
                 result = bridge.wait_point()
                 _bridge_move(bridge, 0, 0, 10)   # lift clear
                 if result is None:
-                    print("ERROR: touch point was NOT "
-                          "recorded.")
+                    print("ERROR: touch point was NOT recorded.")
                 return result
-            continue
-        try:
-            answer = _ask(
-                f"  down {descended}mm total. Touching? "
-                "y = yes, Enter = lower: ").strip().lower()
-        except KeyboardInterrupt:
-            print("\nTOUCH ABORTED (interrupted); "
-                  "lifting 10mm.")
-            _bridge_move(bridge, 0, 0, 10)
-            return None
-        except EOFError:
-            # v36: stdin closed (e.g. the SSH channel ended)
-            # must never keep descending on its own.
-            print("\nTOUCH ABORTED: end of input; "
-                  "lifting 10mm.")
-            _bridge_move(bridge, 0, 0, 10)
-            return None
-        if answer == "y":
-            bridge._drain(bridge.points)
-            bridge._drain(bridge.failures)
-            if not bridge.send("MARK"):
-                return None
-            result = bridge.wait_point()
-            _bridge_move(bridge, 0, 0, 10)   # lift clear
-            if result is None:
-                print("ERROR: touch point was NOT recorded.")
-            return result
+    except KeyboardInterrupt:
+        print("\nTOUCH ABORTED (interrupted); lifting 10mm. "
+              "The program keeps running.")
+        _bridge_move(bridge, 0, 0, 10)
+        return None
     print("ERROR: descended 40mm without a confirmed touch; "
           "stopping the touch here (lifted nothing).")
     _bridge_move(bridge, 0, 0, 10)
     return None
+
+
+# ----------------------------------------------------------------
+# v42: calibration progress persistence, gotoxyz, runtime speed
+# ----------------------------------------------------------------
+
+def _now_iso():
+    return datetime.now().astimezone().isoformat(
+        timespec="seconds")
+
+
+def save_calibration_progress(calib_state, path=None):
+    """Write the in-progress calibration to disk ATOMICALLY.
+
+    v42 requirement 1 ("don't forget that point"): called
+    the moment every touch is recorded, whenever the calib
+    stage changes, and again on any clean exit mid-calib -
+    so a crash, a dropped SSH session or a closed program
+    can never lose a confirmed touch again (in v41 the
+    touches lived only in memory and died with the
+    process, twice in one evening). The write goes to a
+    temp file in the same folder and is os.replace()d over
+    the target, so even a power cut mid-write cannot leave
+    a half-written progress file.
+    """
+    path = Path(path) if path is not None else \
+        CALIBRATION_PROGRESS_FILE
+    touches = {}
+    for name, pair in calib_state.get("touches", {}).items():
+        touches[name] = [
+            {"xyz_um": list(t[0]),
+             "joints_mdeg": list(t[1]),
+             "time": t[2] if len(t) > 2 else None}
+            for t in pair]
+    data = {
+        "version": VERSION,
+        "saved_at": _now_iso(),
+        "stage": calib_state.get("stage", "corners"),
+        "index": calib_state.get("index", 0),
+        "center_target": calib_state.get("center_target"),
+        "touches": touches,
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1),
+                   encoding="utf-8")
+    os.replace(tmp, path)
+    return data
+
+
+def load_calibration_progress(path=None):
+    """Read calibration_progress.json; None if absent/bad.
+
+    Structural validation only: every corner entry must be
+    a list of touch dicts with an 8-value xyz_um and an
+    8-value joints_mdeg. Anything else is treated as no
+    progress (the file may be hand-edited or truncated).
+    """
+    path = Path(path) if path is not None else \
+        CALIBRATION_PROGRESS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    touches = data.get("touches")
+    if not isinstance(touches, dict):
+        return None
+    for name, pair in touches.items():
+        if name not in dict(CALIB_CORNERS):
+            return None
+        if not isinstance(pair, list) or len(pair) > 2:
+            return None
+        for touch in pair:
+            if not isinstance(touch, dict):
+                return None
+            if len(touch.get("xyz_um") or []) != 8:
+                return None
+            if len(touch.get("joints_mdeg") or []) != 8:
+                return None
+    if data.get("stage") not in ("corners", "centre"):
+        data["stage"] = "corners"
+    return data
+
+
+def clear_calibration_progress(path=None):
+    """Remove the progress file (calib finished/aborted)."""
+    path = Path(path) if path is not None else \
+        CALIBRATION_PROGRESS_FILE
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def progress_touch_count(data):
+    """Total confirmed touches stored in a progress dict."""
+    return sum(len(pair)
+               for pair in data.get("touches", {}).values())
+
+
+def calib_state_from_progress(data):
+    """Rebuild the main loop's calib_state from progress.
+
+    Touches come back as (xyz, joints, time) triples - the
+    third element is the v42 timestamp; averaging ignores
+    it. The index points at the first corner with fewer
+    than two touches (corners may have been taught in any
+    order); when all four are complete the stage is
+    'centre', exactly where the interrupted run left off.
+    """
+    touches = {}
+    for name, pair in data.get("touches", {}).items():
+        touches[name] = [
+            (list(t["xyz_um"]), list(t["joints_mdeg"]),
+             t.get("time")) for t in pair]
+    state = {"index": 0, "touches": touches,
+             "stage": data.get("stage", "corners"),
+             "center_target": data.get("center_target")}
+    nxt = next_incomplete_corner(touches)
+    if nxt is None:
+        state["stage"] = "centre"
+    else:
+        state["index"] = nxt
+        if state["stage"] == "centre":
+            state["stage"] = "corners"
+    return state
+
+
+def next_incomplete_corner(touches):
+    """Index of the first corner with <2 touches, or None.
+
+    v42: corners may be taught in any reachable order, so
+    'next' is always derived from what is actually stored,
+    never from a fixed sequence assumption.
+    """
+    for i, (name, _desc) in enumerate(CALIB_CORNERS):
+        if len(touches.get(name, [])) < 2:
+            return i
+    return None
+
+
+def print_progress_summary(data):
+    """One-screen summary of a stored calibration progress."""
+    print(f"CALIB PROGRESS ({data.get('version', '?')}, "
+          f"saved {data.get('saved_at', '?')}): "
+          f"{progress_touch_count(data)}/8 corner touches, "
+          f"stage {data.get('stage', 'corners')}")
+    for name, desc in CALIB_CORNERS:
+        pair = data.get("touches", {}).get(name, [])
+        stamps = ", ".join(t.get("time") or "?"
+                           for t in pair) or "-"
+        print(f"  {name} ({desc}): {len(pair)}/2 "
+              f"touches [{stamps}]")
+
+
+GOTOXYZ_RE = re.compile(
+    r"^gotoxyz\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)"
+    r"\s+(-?\d+(?:\.\d+)?)$")
+
+
+def do_gotoxyz(bridge, start5, text):
+    """v42 `gotoxyz X Y Z` (mm, absolute DLL frame).
+
+    ONE absolute GOTO - a single smooth MoveLinear at the
+    session speed - instead of a staircase of small jog
+    steps (the v41 way of crossing the sheet: six 30mm
+    MOVE steps, each with its own accel/decel). Pitch and
+    roll are held at the current pose. The target passes
+    the Python safety box here and the native v42 gate in
+    probe.exe before any motion. Returns the settled
+    position (array3 list) or None on any failure; the
+    caller keeps the session alive on None except when the
+    bridge itself died.
+    """
+    match = GOTOXYZ_RE.match(text)
+    if not match:
+        print("ERROR: use 'gotoxyz <x_mm> <y_mm> <z_mm>', "
+              "e.g. gotoxyz 229.1 0 64.3 (absolute mm, the "
+              "same frame as the printed positions).")
+        return None
+    current = bridge.current_position()
+    if current is None:
+        print("ERROR: gotoxyz could not read the current "
+              "position; not sent.")
+        return None
+    target = [int(round(float(match.group(i)) * 1000))
+              for i in (1, 2, 3)]
+    target += [current[3], current[4]]
+    if not goto_target_ok(start5, target):
+        print("ERROR: gotoxyz target is outside the safe "
+              "GOTO box around the start position; NOT sent.")
+        print("هدف بیرون جعبه امن است؛ حرکت نفرستادم.")
+        return None
+    bridge._drain(bridge.positions)
+    settle_failed(bridge)  # clear stale failures
+    if not bridge.send(
+            f"GOTO {target[0]} {target[1]} {target[2]} "
+            f"{target[3]} {target[4]}"):
+        return None
+    position = bridge.wait_position(GOTO_REPLY_TIMEOUT)
+    if position is None:
+        print("ERROR: no position reply after gotoxyz.")
+        return None
+    if settle_failed(bridge):
+        print("WARNING: SETTLE FAIL - the robot did NOT "
+              "reach the gotoxyz target; the position below "
+              "is where it actually stopped.")
+        print("هشدار: ربات به هدف نرسید.")
+    print(f"Position: {fmt_mm(position)} (gotoxyz)")
+    return position
+
+
+def do_speed(bridge, text, current_speed):
+    """v42 `speed <1-100>`: runtime session-speed change.
+
+    Sends the native SPEED command (probe v42 calls
+    Speed('A', n) itself) - no program restart, NO re-home
+    (in v41 the speed was a startup argument, and changing
+    it mid-evening cost a full homing cycle). Returns the
+    new speed, or None when the command was rejected
+    (current_speed then stays in force).
+    """
+    parts = text.split()
+    value = None
+    if len(parts) == 2:
+        try:
+            value = int(parts[1])
+        except ValueError:
+            value = None
+    if value is None or not 1 <= value <= 100:
+        print("ERROR: use 'speed <1-100>', e.g. speed 50. "
+              f"Current speed stays {current_speed}%.")
+        return None
+    if not bridge.send(f"SPEED {value}"):
+        return None
+    print(f"Speed set to {value}% (v42 runtime; no re-home "
+          "needed). / سرعت جلسه شد "
+          f"{value}٪")
+    return value
 
 
 def average_calib_touches(touches):
@@ -2131,6 +2479,15 @@ def print_self_check(bridge, args, draw_speed, points,
               f"pencil touch Z "
               f"{calib.get('pencil_touch_z_mm')}mm")
     print(f"  points saved: {len(points)}")
+    # v42: an interrupted calibration is resumable - say so
+    # at startup instead of letting the touches be forgotten.
+    progress = load_calibration_progress()
+    if progress is not None and \
+            progress_touch_count(progress) > 0:
+        print(f"  calib progress (v42): "
+              f"{progress_touch_count(progress)}/8 touches "
+              f"stored ({progress.get('saved_at', '?')}) - "
+              "type 'calib resume' to continue it")
     # v39: kinematics module status. The FK self-test runs
     # the verified DH model against the three poses recorded
     # on this arm (home/near1/corner1) - pure Python, no
@@ -2172,6 +2529,12 @@ def print_self_check(bridge, args, draw_speed, points,
           "calib/draw2 as manual steps); draw2 prints a "
           "planner-model timing plan and a predicted-vs-"
           "measured check after the draw")
+    print("  v42: calib saves progress after EVERY touch "
+          "('calib resume' after any restart); touch "
+          "answers y / Enter / u (up 1mm) / a (abort); "
+          "runtime 'speed <1-100>'; 'gotoxyz X Y Z' single "
+          "smooth move; native motion gate + strict "
+          "parsing in probe.exe")
     last = "none found"
     try:
         lines = SESSION_LOG.read_text(
@@ -2269,7 +2632,10 @@ def main():
         # a rehearsal can never overwrite real calibration
         # or real saved points.
         global CALIBRATION_FILE
+        global CALIBRATION_PROGRESS_FILE
         CALIBRATION_FILE = SIM_CALIBRATION_FILE
+        CALIBRATION_PROGRESS_FILE = \
+            SIM_CALIBRATION_PROGRESS_FILE
         if Path(args.library) == DEFAULT_LIBRARY:
             library_path = SIM_LIBRARY_FILE
         if not CALIBRATION_FILE.is_file():
@@ -2401,6 +2767,9 @@ def main():
                            home_speed=args.home_speed,
                            log_file=log_file)
     exit_code = 0
+    calib_state = None  # v42: hoisted so the finally block
+    # can persist an in-progress calibration on ANY exit.
+    session_speed = args.speed  # v42: runtime 'speed' target
     try:
         if not bridge.wait_ready():
             print(f"ERROR: bridge did not print READY within "
@@ -2416,7 +2785,8 @@ def main():
         start_xyz = start[:3]
         start5 = start[:5]  # v34: for the GOTO safety box
         current_xyz = list(start_xyz)
-        calib_state = None  # v35: {"index": int, "touches": {}}
+        # calib_state: {"index", "touches", "stage",
+        # "center_target"} - declared before the try (v42).
         print(f"\nREADY. Start position: {fmt_mm(start)}")
         print_self_check(bridge, args, draw_speed, points,
                          sim=args.sim)
@@ -2542,6 +2912,28 @@ def main():
                     continue
                 if not bridge.send(f"GRIPMM {mm}"):
                     break
+                continue
+            if text.startswith("speed"):
+                # v42: runtime session speed (native SPEED;
+                # no restart, no re-home).
+                new_speed = do_speed(bridge, text,
+                                     session_speed)
+                if new_speed is None:
+                    if not bridge.alive():
+                        break
+                    continue
+                session_speed = new_speed
+                continue
+            if text.startswith("gotoxyz"):
+                # v42: one smooth absolute MoveLinear to
+                # X Y Z in mm (checked BEFORE 'goto', which
+                # would also prefix-match this command).
+                position = do_gotoxyz(bridge, start5, text)
+                if position is None:
+                    if not bridge.alive():
+                        break
+                    continue
+                current_xyz = position[:3]
                 continue
             if text.startswith("goto"):
                 parts = text.split()
@@ -2782,12 +3174,88 @@ def main():
                     points, library_path,
                     center_touch=bridge.synthetic_center_touch())
                 continue
+            if text == "calib resume":
+                # v42: rebuild the calib state from the
+                # progress file after a restart/crash.
+                if calib_state is not None:
+                    print("Calibration already in progress "
+                          f"(corner {calib_state['index'] + 1}/4).")
+                    continue
+                progress = load_calibration_progress()
+                if progress is None or \
+                        progress_touch_count(progress) == 0:
+                    print("No stored calib progress to resume "
+                          f"({CALIBRATION_PROGRESS_FILE.name} "
+                          "missing or empty). Type 'calib' to "
+                          "start a fresh one.")
+                    continue
+                calib_state = calib_state_from_progress(
+                    progress)
+                print_progress_summary(progress)
+                print("CALIB RESUMED (v42): every stored "
+                      "touch was kept - nothing to re-touch "
+                      "except the missing ones.")
+                if calib_state["stage"] == "centre":
+                    print("All 4 corners are stored. Type "
+                          "'centre' for the centre check.")
+                else:
+                    name, desc = CALIB_CORNERS[
+                        calib_state["index"]]
+                    have = len(calib_state["touches"].get(
+                        name, []))
+                    print(f"Next: corner "
+                          f"{calib_state['index'] + 1}/4: "
+                          f"{name} = {desc} ({have}/2 touches "
+                          "stored). Jog above it, then "
+                          "'touch' - or 'corner <1-4>' to "
+                          "pick a different corner.")
+                continue
             if text == "calib":
                 if calib_state is not None:
                     print("Calibration already in progress "
                           f"(corner {calib_state['index'] + 1}/4). "
                           "Type 'calib abort' to cancel it.")
                     continue
+                # v42: a stored progress file is offered for
+                # resume BEFORE anything new starts. EOF on
+                # the prompt (dead input channel) defaults
+                # to RESUME - stored touches are never
+                # discarded by silence.
+                progress = load_calibration_progress()
+                if progress is not None and \
+                        progress_touch_count(progress) > 0:
+                    print_progress_summary(progress)
+                    try:
+                        answer = _ask(
+                            "Resume this calibration? "
+                            "y = resume, Enter = start fresh "
+                            "(stored touches DISCARDED): "
+                            ).strip().lower()
+                    except EOFError:
+                        answer = "y"
+                    if answer == "y":
+                        calib_state = calib_state_from_progress(
+                            progress)
+                        print("CALIB RESUMED (v42).")
+                        if calib_state["stage"] == "centre":
+                            print("All 4 corners are stored. "
+                                  "Type 'centre' for the "
+                                  "centre check.")
+                        else:
+                            name, desc = CALIB_CORNERS[
+                                calib_state["index"]]
+                            have = len(
+                                calib_state["touches"].get(
+                                    name, []))
+                            print(f"Next: corner "
+                                  f"{calib_state['index'] + 1}/4: "
+                                  f"{name} = {desc} ({have}/2 "
+                                  "touches stored). Jog above "
+                                  "it, then 'touch'.")
+                        continue
+                    clear_calibration_progress()
+                    print("Stored progress discarded; "
+                          "starting a fresh calibration.")
                 calib_state = {"index": 0, "touches": {},
                                "stage": "corners",
                                "center_target": None}
@@ -2796,13 +3264,58 @@ def main():
                       "jog the pencil ~10mm above the corner, "
                       "then type 'touch'. Every corner is "
                       "touched TWICE (the two touches are "
-                      "averaged - this halves teach noise).")
+                      "averaged - this halves teach noise). "
+                      "v42: corners may be taught in ANY "
+                      "order ('corner <1-4>' picks the next "
+                      "one) and every touch is saved to disk "
+                      "the moment it is recorded.")
                 print(f"Corner 1/4: {name} = {desc}. "
                       "Jog above it, then 'touch'.")
                 continue
             if text == "calib abort":
                 calib_state = None
-                print("Calibration cancelled; nothing saved.")
+                # v42: an explicit abort discards the stored
+                # progress too - contrast with any
+                # UNINTENTIONAL exit (crash, EOF, quit),
+                # which keeps it for 'calib resume'.
+                clear_calibration_progress()
+                print("Calibration cancelled; stored progress "
+                      "cleared. (An unintentional exit would "
+                      "have kept it - v42.)")
+                continue
+            if text.startswith("corner"):
+                # v42: teach the corners in any reachable
+                # order - pick which corner the next 'touch'
+                # belongs to.
+                if calib_state is None or \
+                        calib_state.get("stage") != "corners":
+                    print("ERROR: 'corner' only works during "
+                          "calib (corner stage).")
+                    continue
+                parts = text.split()
+                idx = None
+                if len(parts) == 2:
+                    token = parts[1]
+                    if token.isdigit() and \
+                            1 <= int(token) <= 4:
+                        idx = int(token) - 1
+                    else:
+                        for i, (n, _d) in enumerate(
+                                CALIB_CORNERS):
+                            if n == token:
+                                idx = i
+                                break
+                if idx is None:
+                    print("ERROR: use 'corner <1-4>' or "
+                          "'corner corner2'.")
+                    continue
+                calib_state["index"] = idx
+                name, desc = CALIB_CORNERS[idx]
+                have = len(calib_state["touches"].get(
+                    name, []))
+                print(f"Corner {idx + 1}/4 selected: {name} "
+                      f"= {desc} ({have}/2 touches stored). "
+                      "Jog above it, then 'touch'.")
                 continue
             if text == "centre":
                 if calib_state is None or \
@@ -2852,6 +3365,10 @@ def main():
                     continue
                 current_xyz = position[:3]
                 calib_state["center_target"] = target
+                try:
+                    save_calibration_progress(calib_state)
+                except OSError:
+                    pass
                 print("Above the fitted sheet centre. Now "
                       "type 'touch' for the centre check.")
                 continue
@@ -2862,7 +3379,13 @@ def main():
                     continue
                 if calib_state.get("stage") == "centre":
                     print("Centre check touch...")
-                    result = guided_touch(bridge)
+                    try:
+                        result = guided_touch(bridge)
+                    except KeyboardInterrupt:
+                        print("\nCentre touch interrupted; "
+                              "nothing recorded, session "
+                              "continues.")
+                        result = None
                     if result is None:
                         print("Centre touch NOT recorded; "
                               "type 'centre' then 'touch' "
@@ -2870,10 +3393,15 @@ def main():
                         if not bridge.alive():
                             break
                         continue
-                    finish_calibration(
+                    finished = finish_calibration(
                         bridge, calib_state["touches"],
                         points, library_path,
                         center_touch=result)
+                    if finished:
+                        # v42: the calibration is complete
+                        # and saved as calibration.json - the
+                        # progress file has done its job.
+                        clear_calibration_progress()
                     calib_state = None
                     position = bridge.current_position()
                     if position is not None:
@@ -2881,37 +3409,73 @@ def main():
                     continue
                 name, desc = CALIB_CORNERS[calib_state["index"]]
                 done = calib_state["touches"].get(name, [])
+                if len(done) >= 2:
+                    print(f"{name} already has its 2 touches. "
+                          "Use 'corner <1-4>' to pick another "
+                          "corner.")
+                    continue
                 print(f"Touch {len(done) + 1}/2 for {name} "
                       f"({desc})...")
-                result = guided_touch(bridge)
+                # v42: an interrupt at the dispatch level is
+                # also just an aborted touch now (guided_
+                # touch catches its own too) - the session
+                # must survive it.
+                try:
+                    result = guided_touch(bridge)
+                except KeyboardInterrupt:
+                    print("\nTouch interrupted; nothing "
+                          "recorded, session continues.")
+                    result = None
                 if result is None:
                     print("Touch NOT recorded; try again "
                           "(stay at this corner).")
                     if not bridge.alive():
                         break
                     continue
-                done.append(result)
+                # v42: timestamp the touch and PERSIST IT
+                # IMMEDIATELY - this is the exact moment
+                # v41 lost touches to a dead process.
+                done.append((result[0], result[1], _now_iso()))
                 calib_state["touches"][name] = done
+                try:
+                    save_calibration_progress(calib_state)
+                    total = sum(len(p) for p in
+                                calib_state["touches"].values())
+                    saved_note = (f" Progress saved ({total}/8 "
+                                  "touches on disk).")
+                except OSError as exc:
+                    saved_note = (f" WARNING: progress save "
+                                  f"failed: {exc}")
                 xyz = result[0]
                 print(f"TOUCH RECORDED {name} #{len(done)}: "
                       f"X={xyz[0] / 1000:.1f} "
                       f"Y={xyz[1] / 1000:.1f} "
-                      f"Z={xyz[2] / 1000:.1f} mm")
+                      f"Z={xyz[2] / 1000:.1f} mm.{saved_note}")
                 if len(done) < 2:
                     print("Jog back above the SAME corner "
                           "and 'touch' again (2/2).")
                     continue
-                calib_state["index"] += 1
-                if calib_state["index"] < 4:
-                    name2, desc2 = CALIB_CORNERS[
-                        calib_state["index"]]
-                    print(f"Corner {calib_state['index'] + 1}/4: "
-                          f"{name2} = {desc2}. Jog above it, "
-                          "then 'touch'.")
+                # v42: corners may complete in ANY order -
+                # the next corner is whichever is incomplete.
+                nxt = next_incomplete_corner(
+                    calib_state["touches"])
+                if nxt is not None:
+                    calib_state["index"] = nxt
+                    name2, desc2 = CALIB_CORNERS[nxt]
+                    have2 = len(calib_state["touches"].get(
+                        name2, []))
+                    print(f"Corner {nxt + 1}/4: {name2} = "
+                          f"{desc2} ({have2}/2 touches). Jog "
+                          "above it, then 'touch' - or "
+                          "'corner <1-4>' to pick another.")
                     continue
                 # v38: independent CENTRE check before the
                 # calibration can finish (standards SS5.2).
                 calib_state["stage"] = "centre"
+                try:
+                    save_calibration_progress(calib_state)
+                except OSError:
+                    pass
                 print("All 4 corners done. CENTRE CHECK: "
                       "type 'centre' - the robot moves above "
                       "the fitted sheet centre - then 'touch'. "
@@ -2945,7 +3509,7 @@ def main():
                           "- check points_library.json.")
                     continue
                 position = draw_square(bridge, xyz,
-                                       args.speed)
+                                       session_speed)
                 if position is None:
                     print("ERROR: draw stopped early.")
                     if not bridge.alive():
@@ -3120,6 +3684,20 @@ def main():
             print("Unknown command. Type 'help'. / فرمان نامشخص؛ "
                   "help را بزن.")
     finally:
+        # v42: persist an in-progress calibration on ANY
+        # clean exit (quit, EOF, script end, error break) -
+        # combined with the per-touch saves, a confirmed
+        # touch can no longer be lost with the process.
+        if calib_state is not None:
+            try:
+                save_calibration_progress(calib_state)
+                print("Calib progress saved "
+                      f"({CALIBRATION_PROGRESS_FILE.name}) - "
+                      "next run: 'calib resume' continues "
+                      "where this stopped.")
+            except OSError as exc:
+                print(f"WARNING: could not save calib "
+                      f"progress: {exc}")
         bridge.close()
         try:
             save_library(library_path, points)

@@ -39,11 +39,11 @@ def main():
     print("test_v40")
 
     # -- version pins ---------------------------------------------
-    check(jog_record.VERSION == "v41", "jog_record is v41")
+    check(jog_record.VERSION == "v42", "jog_record is v42")
     cpp = (Path(__file__).resolve().parent.parent /
            "cpp" / "probe.cpp").read_text(encoding="utf-8",
                                           errors="replace")
-    check("native probe v41" in cpp, "native banner is v41")
+    check("native probe v42" in cpp, "native banner is v42")
 
     # -- error knowledge base --------------------------------------
     must_have = [201, 202, 203, 300, 301, 533, 561, 562, 563,

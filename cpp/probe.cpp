@@ -1,4 +1,25 @@
-// SCORBOT-ER 4u USBC.dll native C++ probe v41 (bridge-jog:
+// SCORBOT-ER 4u USBC.dll native C++ probe v42 (bridge-jog:
+// v42 (27 Dec 2026, commissioned after the first live
+// calib session): the converged Copilot/ChatGPT review
+// findings, fixed natively. (1) ONE mandatory motion-
+// validation gate: ValidateTarget() checks EVERY absolute
+// target (GOTO / JGOTO / every PATH point, the whole path
+// BEFORE any point is taught or moved) against the same
+// safety box the Python side enforces (relative to the
+// post-homing READY pose: X/Y +-350mm, Z -650/+250mm,
+// pitch delta +-180deg, roll delta +-60deg); MOVE targets
+// (current + delta) pass the same gate. A rejected target
+// prints REJECTED ... (v42 gate) and NO motion is called.
+// (2) Strict parsing everywhere in bridge-jog: whitespace
+// tokens parsed with StrictLong (digits only, whole token
+// consumed, strtol range-checked) - the sscanf/atol-style
+// lax reads are gone, so "GOTO abc ..." or a value with
+// trailing garbage is rejected instead of silently
+// becoming 0. (3) New SPEED <1-100> command: runtime
+// Speed('A', n) (+ SpeedLin when present) so the session
+// speed no longer costs a restart + re-home to change.
+// DLL call sequences, homing, settle logic and the MARK
+// flow are UNCHANGED from v41.
 // v41 (research round 3, docs/v41-research.md): no new DLL
 // surface - the round-3 sweep again found no ShowTorque
 // payload documentation, no MoveCircularVect/MoveSpline
@@ -316,6 +337,7 @@
 #include <cstdint>
 #include <cmath>
 #include <cctype>
+#include <cerrno>
 
 typedef void (*CallBackFun)(void *);
 typedef int (*Init3)(short, CallBackFun, CallBackFun);
@@ -1718,6 +1740,110 @@ static void ReadPosition5(GetCurrentPositionFn getPos,
     for (int i = 0; i < 5; i++) out[i] = c[i];
 }
 
+// ----------------------------------------------------------------
+// v42: strict parsing + the ONE mandatory motion gate.
+//
+// StrictLong: a token is an integer only if it is an optional
+// '-' followed by digits, the WHOLE token is consumed by
+// strtol, strtol reports no range error, and the value lies
+// in [lo, hi]. Anything else ("abc", "12x", "", a value that
+// overflows long, a value outside the range) is rejected.
+// This replaces the sscanf/atol-style reads the external
+// reviews flagged: "GOTO abc 0 0 0 0" used to move to
+// (0,0,0,0,0) silently; now it is rejected before any DLL
+// motion call.
+// ----------------------------------------------------------------
+static bool StrictLong(const char *tok, long lo, long hi,
+                       long *out) {
+    if (!tok || !*tok) return false;
+    const char *p = tok;
+    if (*p == '-') p++;
+    if (!*p) return false;
+    for (const char *q = p; *q; q++)
+        if (*q < '0' || *q > '9') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(tok, &end, 10);
+    if (errno == ERANGE || end == tok || *end != '\0')
+        return false;
+    if (v < lo || v > hi) return false;
+    *out = v;
+    return true;
+}
+
+// Split a command line into whitespace-separated tokens, in
+// place. Returns the token count, or maxToks+1 when there
+// are more tokens than the caller accepts (so an exact-count
+// check rejects trailing garbage instead of ignoring it).
+static int SplitTokens(char *line, char **toks, int maxToks) {
+    int n = 0;
+    char *p = line;
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        if (n >= maxToks) return maxToks + 1;
+        toks[n++] = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (*p) *p++ = '\0';
+    }
+    return n;
+}
+
+// v42 motion gate: the native copy of the Python v34 safety
+// box (jog_record.goto_target_ok), anchored at the pose
+// captured right after homing (g_gateHome5, um/mdeg). EVERY
+// absolute motion target - GOTO, JGOTO, every PATH point
+// (the whole path is validated BEFORE the first point is
+// taught), and the computed target of a relative MOVE -
+// must pass this one function before any Teach/MoveLinear
+// call. Rejection prints a REJECTED line and no motion is
+// issued. Pitch/roll are validated as deltas from the home
+// pose, exactly like the Python box.
+static long g_gateHome5[5] = {0, 0, 0, 0, 0};
+static bool g_gateHomeValid = false;
+
+static bool ValidateTarget(const long target5[5],
+                           const char *what) {
+    if (!g_gateHomeValid) {
+        printf("REJECTED %s (v42 gate): home pose not "
+               "captured; motion gate cannot run.\n", what);
+        fflush(stdout);
+        return false;
+    }
+    static const long kBoxLo[3] = {-350000, -350000, -650000};
+    static const long kBoxHi[3] = {350000, 350000, 250000};
+    static const char *kAxis[3] = {"X", "Y", "Z"};
+    for (int i = 0; i < 3; i++) {
+        long rel = target5[i] - g_gateHome5[i];
+        if (rel < kBoxLo[i] || rel > kBoxHi[i]) {
+            printf("REJECTED %s (v42 gate): %s target "
+                   "%+ldmm from home is outside the safe "
+                   "box (%+ld..%+ldmm); NO motion called.\n",
+                   what, kAxis[i], rel / 1000,
+                   kBoxLo[i] / 1000, kBoxHi[i] / 1000);
+            fflush(stdout);
+            return false;
+        }
+    }
+    long dPitch = target5[3] - g_gateHome5[3];
+    if (dPitch < -180000 || dPitch > 180000) {
+        printf("REJECTED %s (v42 gate): pitch delta "
+               "%+ld mdeg from home exceeds +-180000; NO "
+               "motion called.\n", what, dPitch);
+        fflush(stdout);
+        return false;
+    }
+    long dRoll = target5[4] - g_gateHome5[4];
+    if (dRoll < -60000 || dRoll > 60000) {
+        printf("REJECTED %s (v42 gate): roll delta "
+               "%+ld mdeg from home exceeds +-60000; NO "
+               "motion called.\n", what, dRoll);
+        fflush(stdout);
+        return false;
+    }
+    return true;
+}
+
 // v22 bridge-arm: Home first (only 561 tolerated), READY,
 // then stdin MOVE/OPEN/CLOSE/STATUS/QUIT. Returns false if
 // setup fails or a non-561 error aborts the session.
@@ -1908,6 +2034,32 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
         fflush(stdout);
     }
     PrintPositionArray3(dll);
+    // v42: anchor the native motion gate at the post-homing
+    // pose (the same READY pose the Python safety box is
+    // relative to). Captured once, before READY.
+    {
+        long gatePos[5];
+        ReadPosition5(getPos, gatePos);
+        bool sane = true;
+        for (int i = 0; i < 5; i++)
+            if (gatePos[i] == -999999) sane = false;
+        if (sane) {
+            for (int i = 0; i < 5; i++)
+                g_gateHome5[i] = gatePos[i];
+            g_gateHomeValid = true;
+            printf("v42 motion gate anchored at home pose "
+                   "{%ld,%ld,%ld,%ld,%ld}.\n",
+                   g_gateHome5[0], g_gateHome5[1],
+                   g_gateHome5[2], g_gateHome5[3],
+                   g_gateHome5[4]);
+            fflush(stdout);
+        } else {
+            printf("WARNING: could not read the home pose; "
+                   "the v42 motion gate will reject every "
+                   "absolute target this session.\n");
+            fflush(stdout);
+        }
+    }
     if (g_errorCount != errorsBefore && g_lastErrorCode == 561) {
         printf("WARNING: 561 gripper homing timeout tolerated, "
                "bridge-arm ready. (Arm axes homed; same 561 in "
@@ -2073,16 +2225,18 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // 0..70mm stroke. Error handling mirrors
             // OPEN/CLOSE: 561/911 tolerated, anything else
             // aborts the session.
-            int mm = -1;
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %d %c",
-                                &mm, &extra);
-            if (parsed != 1 || mm < 0) {
+            // v42: strict token parse (was sscanf).
+            char *toks[4];
+            int ntok = SplitTokens(line, toks, 4);
+            long mmL = -1;
+            if (ntok != 2 ||
+                !StrictLong(toks[1], 0, 100000, &mmL)) {
                 printf("REJECTED GRIPMM: use GRIPMM <mm> "
                        "(0..70).\n");
                 fflush(stdout);
                 continue;
             }
+            int mm = (int)mmL;
             if (mm > 70) {
                 printf("GRIPMM clamped to the 70mm stroke: "
                        "%d -> 70\n", mm);
@@ -2134,14 +2288,18 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // its XYZ against the IK target it computed and
             // refuses the point on mismatch.
             long j[5] = {0, 0, 0, 0, 0};
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %ld %ld %ld "
-                                "%ld %ld %c",
-                                &j[0], &j[1], &j[2], &j[3],
-                                &j[4], &extra);
-            if (parsed != 5) {
+            // v42: strict token parse (was sscanf); joint
+            // values are mdeg, hard range +-360000 (+-360deg).
+            char *toks[8];
+            int ntok = SplitTokens(line, toks, 8);
+            bool jOk = (ntok == 6);
+            for (int i = 0; i < 5 && jOk; i++)
+                jOk = StrictLong(toks[i + 1], -360000,
+                                 360000, &j[i]);
+            if (!jOk) {
                 printf("REJECTED JTEACH: use JTEACH j1 j2 "
-                       "j3 j4 j5 (joint mdeg, integers).\n");
+                       "j3 j4 j5 (joint mdeg, integers, "
+                       "+-360000).\n");
                 fflush(stdout);
                 continue;
             }
@@ -2324,17 +2482,66 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                    g_homeSwRaw[4], g_homeSwRaw[5],
                    g_homeSwRaw[6], g_homeSwRaw[7]);
             fflush(stdout);
+        } else if (jogMode && strcmp(cmd, "SPEED") == 0) {
+            // v42: runtime session speed. In v41 the speed
+            // was a startup argument only, so changing it
+            // cost a program restart AND a full re-home.
+            // This calls the same Speed('A', n) the startup
+            // sequence uses (+ SpeedLin when the build has
+            // it, mirroring the PATH speed set/restore) and
+            // updates speedPercent so PATH restores and the
+            // move banners stay consistent. No motion.
+            char *toks[4];
+            int ntok = SplitTokens(line, toks, 4);
+            long nL = 0;
+            if (ntok != 2 ||
+                !StrictLong(toks[1], 1, 100, &nL)) {
+                printf("REJECTED SPEED: use SPEED <1-100>.\n");
+                fflush(stdout);
+                continue;
+            }
+            LONG before = g_errorCount;
+            int rSp = speed((unsigned char)'A', nL);
+            printf("Speed('A',%ld) runtime (v42): "
+                   "return=%d (raw)\n", nL, rSp);
+            if (speedLinFn) {
+                int rSl = speedLinFn((unsigned char)'A', nL);
+                printf("SpeedLin('A',%ld) runtime (v42): "
+                       "return=%d (raw)\n", nL, rSl);
+            }
+            fflush(stdout);
+            PumpMessagesFor(300);
+            if (g_errorCount != before &&
+                g_lastErrorCode != 561 &&
+                g_lastErrorCode != 911) {
+                printf("ERROR code=%ld after SPEED. Session "
+                       "aborted.\n", (long)g_lastErrorCode);
+                fflush(stdout);
+                PrintPositionArray3(dll);
+                return false;
+            }
+            if (g_errorCount != before)
+                printf("WARNING: %ld after SPEED tolerated.\n",
+                       (long)g_lastErrorCode);
+            speedPercent = (int)nL;
+            printf("SPEED set to %d%% (v42 runtime change; "
+                   "no re-home needed).\n", speedPercent);
+            fflush(stdout);
         } else if (strcmp(cmd, "MOVE") == 0) {
-            int dx = 0, dy = 0, dz = 0;
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %d %d %d %c",
-                                &dx, &dy, &dz, &extra);
-            if (parsed != 3) {
+            // v42: strict token parse (was sscanf).
+            char *toks[6];
+            int ntok = SplitTokens(line, toks, 6);
+            long dxL = 0, dyL = 0, dzL = 0;
+            if (ntok != 4 ||
+                !StrictLong(toks[1], -1000, 1000, &dxL) ||
+                !StrictLong(toks[2], -1000, 1000, &dyL) ||
+                !StrictLong(toks[3], -1000, 1000, &dzL)) {
                 printf("REJECTED MOVE: use MOVE dx dy dz "
                        "(mm integers).\n");
                 fflush(stdout);
                 continue;
             }
+            int dx = (int)dxL, dy = (int)dyL, dz = (int)dzL;
             int lim = jogMode ? 30 : 20;
             int cx = dx, cy = dy, cz = dz;
             if (cx > lim) cx = lim; if (cx < -lim) cx = -lim;
@@ -2400,6 +2607,13 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             target[2] = startPos[2] + coords[2];
             target[3] = startPos[3];
             target[4] = startPos[4];
+            // v42 gate: the relative move's absolute target
+            // must pass the same box as every absolute move,
+            // BEFORE MoveLinear is called.
+            if (!ValidateTarget(target, "MOVE")) {
+                PrintPositionArray3(dll);
+                continue;
+            }
             int rMove = moveLinear(vectorName, (short)1, NULL,
                                    (short)0);
             printf("MoveLinear(\"V1\",1,NULL,0): return=%d (raw)\n",
@@ -2443,16 +2657,19 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // path as MOVE, coords {0,0,0,delta,0} with
             // REL_XYZ_CRNT; delta in thousandths of a degree,
             // clamped to +-30000 (+-30 deg), zero rejected.
-            int dpitch = 0;
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %d %c",
-                                &dpitch, &extra);
-            if (parsed != 1) {
+            // v42: strict token parse (was sscanf).
+            char *toks[4];
+            int ntok = SplitTokens(line, toks, 4);
+            long dpitchL = 0;
+            if (ntok != 2 ||
+                !StrictLong(toks[1], -360000, 360000,
+                            &dpitchL)) {
                 printf("REJECTED PITCH: use PITCH delta_mdeg "
                        "(integer, +-30000).\n");
                 fflush(stdout);
                 continue;
             }
+            int dpitch = (int)dpitchL;
             int cp = dpitch;
             if (cp > 30000) cp = 30000;
             if (cp < -30000) cp = -30000;
@@ -2513,6 +2730,11 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             target[2] = startPos[2];
             target[3] = startPos[3] + coords[3];
             target[4] = startPos[4];
+            // v42 gate (same single gate as MOVE/GOTO).
+            if (!ValidateTarget(target, "PITCH")) {
+                PrintPositionArray3(dll);
+                continue;
+            }
             int rMove = moveLinear(vectorName, (short)1, NULL,
                                    (short)0);
             printf("MoveLinear(\"V1\",1,NULL,0): return=%d (raw)\n",
@@ -2558,17 +2780,30 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // path and error handling as MOVE, but Teach uses
             // ABS_XYZ_A (-32766) instead of REL_XYZ_CRNT.
             long gx = 0, gy = 0, gz = 0, gpitch = 0, groll = 0;
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %ld %ld %ld %ld "
-                                "%ld %c",
-                                &gx, &gy, &gz, &gpitch, &groll,
-                                &extra);
-            if (parsed != 5) {
+            // v42: strict token parse (was sscanf) + the
+            // mandatory gate BEFORE anything is taught.
+            char *toks[8];
+            int ntok = SplitTokens(line, toks, 8);
+            long gv[5] = {0, 0, 0, 0, 0};
+            bool gOk = (ntok == 6);
+            for (int i = 0; i < 5 && gOk; i++)
+                gOk = StrictLong(toks[i + 1], -2000000,
+                                 2000000, &gv[i]);
+            if (!gOk) {
                 printf("REJECTED GOTO: use GOTO x_um y_um "
                        "z_um pitch_mdeg roll_mdeg "
                        "(integers).\n");
                 fflush(stdout);
                 continue;
+            }
+            gx = gv[0]; gy = gv[1]; gz = gv[2];
+            gpitch = gv[3]; groll = gv[4];
+            {
+                long target5[5] = {gx, gy, gz, gpitch, groll};
+                if (!ValidateTarget(target5, "GOTO")) {
+                    PrintPositionArray3(dll);
+                    continue;
+                }
             }
             printf("GOTO %ld %ld %ld %ld %ld (absolute, "
                    "%d%% speed)\n",
@@ -2674,17 +2909,33 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // Full settle wait + collision handling identical
             // to GOTO.
             long gx = 0, gy = 0, gz = 0, gpitch = 0, groll = 0;
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %ld %ld %ld %ld "
-                                "%ld %c",
-                                &gx, &gy, &gz, &gpitch, &groll,
-                                &extra);
-            if (parsed != 5) {
+            // v42: strict token parse (was sscanf) + the
+            // mandatory gate BEFORE anything is taught -
+            // JGOTO can no longer bypass the checks that
+            // GOTO passes (the external reviews' main
+            // finding).
+            char *toks[8];
+            int ntok = SplitTokens(line, toks, 8);
+            long gv[5] = {0, 0, 0, 0, 0};
+            bool gOk = (ntok == 6);
+            for (int i = 0; i < 5 && gOk; i++)
+                gOk = StrictLong(toks[i + 1], -2000000,
+                                 2000000, &gv[i]);
+            if (!gOk) {
                 printf("REJECTED JGOTO: use JGOTO x_um y_um "
                        "z_um pitch_mdeg roll_mdeg "
                        "(integers).\n");
                 fflush(stdout);
                 continue;
+            }
+            gx = gv[0]; gy = gv[1]; gz = gv[2];
+            gpitch = gv[3]; groll = gv[4];
+            {
+                long target5[5] = {gx, gy, gz, gpitch, groll};
+                if (!ValidateTarget(target5, "JGOTO")) {
+                    PrintPositionArray3(dll);
+                    continue;
+                }
             }
             if (!moveJoint) {
                 printf("REJECTED JGOTO: MoveJoint export not "
@@ -2796,13 +3047,24 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // closest <= 5mm) so corners blend; a closest
             // approach worse than 5mm prints PATH OVERSHOOT
             // and aborts the PATH with NO fallback.
-            int nPts = 0, pathSpeed = 0;
-            long passUm = 0;
-            char extra = 0;
-            int parsed = sscanf(line, "%*31s %d %d %ld %c",
-                                &nPts, &pathSpeed, &passUm,
-                                &extra);
-            if (parsed != 3 || nPts < 2 || nPts > 32 ||
+            // v42: strict token parse (was sscanf).
+            char *toks[6];
+            int ntok = SplitTokens(line, toks, 6);
+            long nPtsL = 0, pathSpeedL = 0, passUm = 0;
+            if (ntok != 4 ||
+                !StrictLong(toks[1], -1000000, 1000000,
+                            &nPtsL) ||
+                !StrictLong(toks[2], -1000000, 1000000,
+                            &pathSpeedL) ||
+                !StrictLong(toks[3], -100000000, 100000000,
+                            &passUm)) {
+                printf("REJECTED PATH: use PATH n(2-32) "
+                       "speed(1-100) pass_um(500-50000).\n");
+                fflush(stdout);
+                continue;
+            }
+            int nPts = (int)nPtsL, pathSpeed = (int)pathSpeedL;
+            if (nPts < 2 || nPts > 32 ||
                 pathSpeed < 1 || pathSpeed > 100 ||
                 passUm < 500 || passUm > 50000) {
                 printf("REJECTED PATH: use PATH n(2-32) "
@@ -2826,11 +3088,27 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                         (unsigned char)pline[j]);
                 long v[5] = {0, 0, 0, 0, 0};
                 long vpass = passUm;
-                char pextra = 0;
-                int pp = sscanf(pline,
-                                "PT %ld %ld %ld %ld %ld %ld %c",
-                                &v[0], &v[1], &v[2], &v[3],
-                                &v[4], &vpass, &pextra);
+                // v42: strict token parse (was sscanf).
+                // pp keeps the old meaning: 5 = five
+                // values, no per-point pass; 6 = pass too.
+                char pcopy[256];
+                strncpy(pcopy, pline, sizeof(pcopy) - 1);
+                pcopy[sizeof(pcopy) - 1] = '\0';
+                char *ptoks[9];
+                int pntok = SplitTokens(pcopy, ptoks, 9);
+                int pp = -1;
+                if ((pntok == 6 || pntok == 7) &&
+                    strcmp(ptoks[0], "PT") == 0) {
+                    bool vOk = true;
+                    for (int k = 0; k < 5 && vOk; k++)
+                        vOk = StrictLong(ptoks[k + 1],
+                                         -2000000, 2000000,
+                                         &v[k]);
+                    if (vOk && pntok == 7)
+                        vOk = StrictLong(ptoks[6], 0,
+                                         50000, &vpass);
+                    if (vOk) pp = (pntok == 7) ? 6 : 5;
+                }
                 if (pp != 5 && pp != 6) {
                     printf("REJECTED PATH: bad PT line %d: "
                            "%s", i + 1, pline);
@@ -2849,6 +3127,22 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                 }
                 for (int k = 0; k < 5; k++) pts[i][k] = v[k];
                 ptsPass[i] = (pp == 6) ? vpass : passUm;
+            }
+            if (!okPts) continue;
+            // v42 gate: validate the WHOLE path before the
+            // first point is taught or moved - a bad point
+            // late in the path can no longer leave a
+            // half-executed trajectory behind (external
+            // review finding).
+            for (int i = 0; i < nPts; i++) {
+                if (!ValidateTarget(pts[i], "PATH")) {
+                    printf("REJECTED PATH: point %d failed "
+                           "the v42 gate; PATH NOT run.\n",
+                           i + 1);
+                    fflush(stdout);
+                    okPts = false;
+                    break;
+                }
             }
             if (!okPts) continue;
             printf("PATH %d points at %d%% speed, pass "
@@ -3180,9 +3474,13 @@ int main(int argc, char **argv) {
         mode = 1; // INIT_MODE_ONLINE
         modeName = "BRIDGE-ARM (real robot, Home + MOVE/gripper stdin)";
         bridgeArm = true;
-        if (argc > 2) bridgeSpeed = atoi(argv[2]);
-        if (bridgeSpeed < 1) bridgeSpeed = 1;
-        if (bridgeSpeed > 100) bridgeSpeed = 100;
+        // v42: strict argv parse (was atoi, which silently
+        // mapped garbage to 0).
+        if (argc > 2) {
+            long v = 0;
+            if (StrictLong(argv[2], 1, 100, &v))
+                bridgeSpeed = (int)v;
+        }
     } else if (argc > 1 && strcmp(argv[1], "bridge-record") == 0) {
         mode = 1; // INIT_MODE_ONLINE
         modeName = "BRIDGE-RECORD (real robot, read-only point recorder)";
@@ -3191,15 +3489,20 @@ int main(int argc, char **argv) {
         mode = 1; // INIT_MODE_ONLINE
         modeName = "BRIDGE-JOG (real robot, Home + jog/MARK stdin)";
         bridgeJog = true;
-        if (argc > 2) bridgeSpeed = atoi(argv[2]);
-        if (bridgeSpeed < 1) bridgeSpeed = 1;
-        if (bridgeSpeed > 100) bridgeSpeed = 100;
-        if (argc > 3) bridgeHomeSpeed = atoi(argv[3]);
-        if (bridgeHomeSpeed < 1) bridgeHomeSpeed = 1;
-        if (bridgeHomeSpeed > 100) bridgeHomeSpeed = 100;
+        // v42: strict argv parse (was atoi).
+        if (argc > 2) {
+            long v = 0;
+            if (StrictLong(argv[2], 1, 100, &v))
+                bridgeSpeed = (int)v;
+        }
+        if (argc > 3) {
+            long v = 0;
+            if (StrictLong(argv[3], 1, 100, &v))
+                bridgeHomeSpeed = (int)v;
+        }
     }
 
-    printf("SCORBOT USBC.dll native probe v41, mode=%s (sMode=%d)\n",
+    printf("SCORBOT USBC.dll native probe v42, mode=%s (sMode=%d)\n",
            modeName, mode);
     if (bridgeRecord) {
         printf("BRIDGE-RECORD: read-only point recorder. "

@@ -1,7 +1,9 @@
-"""v41 simulation bridge (--sim): a pure-Python fake bridge.
-(v41: TQPROBE / HOMESW also fill the result queues the
-guided 'session' checklist waits on, mirroring the real
-bridge's reader-thread queues.)
+"""v42 simulation bridge (--sim): a pure-Python fake bridge.
+(v42: SPEED sets the session speed at runtime, mirroring
+the native v42 SPEED command. v41: TQPROBE / HOMESW also
+fill the result queues the guided 'session' checklist
+waits on, mirroring the real bridge's reader-thread
+queues.)
 
 Emulates the JogBridge protocol (MOVE / PITCH / GOTO /
 JGOTO / JTEACH / TQPROBE / HOMESW / STATUS / MARK / OPEN /
@@ -274,6 +276,13 @@ class SimBridge:
             perc = int(round(self.jaw_mm / 70.0 * 100.0))
             print(f"JAW perc={perc} mm={self.jaw_mm} "
                   f"(sim synthetic)", flush=True)
+        elif cmd == "SPEED":
+            # v42: runtime session speed (native v42 SPEED
+            # calls Speed('A', n) itself; the sim just takes
+            # the value so later moves animate at it).
+            self.speed = max(1, min(100, int(parts[1])))
+            print(f"SPEED set to {self.speed}% (sim).",
+                  flush=True)
         elif cmd == "QUIT":
             self._alive = False
         return True

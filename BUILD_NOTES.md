@@ -1,3 +1,93 @@
+# v42 BUILD NOTES (27 Dec 2026)
+
+Commissioned after the first live calib session (three
+process deaths lost recorded touches; speed was
+startup-only and cost a re-home; the touch dialogue had
+no way back from one step too deep). Design detail in
+`docs/v42-changes.md`. **Nothing in v42 has been run on
+hardware** — native compile + Python unit/sim tests only,
+including the full unattended sim+script rehearsal. All
+previous suites stay green (smart 3418, v35 23, v36 30,
+v37 51, v38 56, v39 67, v40 all, v41 all, v42 all).
+
+## What changed
+
+Native (cpp/probe.cpp, banner v42, exe 267,264 bytes —
+zig 0.15.2 `zig c++ -target x86-windows-gnu -O2`, PE32
+i386; v41 was 264,192):
+- ONE mandatory motion gate: ValidateTarget() checks
+  GOTO / JGOTO / every PATH point (whole path BEFORE
+  teaching) / MOVE+PITCH computed targets against the
+  Python v34 safety box anchored at the post-homing
+  pose (X/Y +-350mm, Z -650/+250mm, pitch +-180deg,
+  roll +-60deg). Rejection prints REJECTED (v42 gate),
+  no motion is called. This is the converged Copilot /
+  ChatGPT review finding, fixed on the native side.
+- Strict parsing: StrictLong + exact token counts
+  replace every sscanf numeric read in bridge-jog and
+  the atoi() argv reads; trailing garbage, non-numbers
+  and overflows are rejected, never silently zeroed.
+- New SPEED <1-100> command: runtime Speed('A', n)
+  (+ SpeedLin when present); updates the session speed.
+- DLL call sequences, homing, settle logic and the MARK
+  flow are UNCHANGED.
+
+Python (hand/jog_record.py VERSION v42, hand/sim_bridge.py):
+- Calib persistence: every confirmed touch is written
+  to calibration_progress.json IMMEDIATELY (atomic
+  temp + os.replace), with its timestamp; the file is
+  also written on stage change and on any clean exit
+  mid-calib. `calib resume` rebuilds the state; `calib`
+  offers resume when a file exists (EOF defaults to
+  resume); only `calib abort` clears it. Corners may be
+  taught in any order (`corner <1-4>`); the next corner
+  is always the first incomplete one.
+- Touch dialogue: 'u' raises 1mm and re-asks (descent
+  then continues in 1mm steps), 'a' aborts safely (lift
+  10mm, program keeps running). KeyboardInterrupt
+  anywhere inside a touch is the same safe abort (v41
+  caught it only at the prompt; an interrupt during a
+  descent MOVE killed the whole program).
+- `speed <1-100>` runtime command (native SPEED; the
+  legacy draw uses the live session speed).
+- `gotoxyz X Y Z` (mm): one smooth absolute MoveLinear
+  through the Python box + native gate, pitch/roll held.
+- --check and the startup SELF-CHECK report stored
+  calib progress. SimBridge mirrors SPEED.
+
+## Tests
+
+hand/test_v42.py (new, all passing): version/native
+markers (gate call sites >= 6, no atol(/atoi( left),
+whole-PATH gate line, SPEED), progress save/load
+round-trip (atomicity, timestamps, corrupt/unknown
+files -> None, clear), resume semantics with
+out-of-order corners, averaging of resumed touches,
+guided_touch 'u'/'a'/interrupt-during-MOVE against a
+fake bridge (raise recorded 1mm higher; abort lifts and
+records nothing; no exception escapes), gotoxyz +
+speed on SimBridge (out-of-box refused with NO GOTO
+sent), and the full unattended --sim --script rehearsal
+(speed -> gotoxyz -> session -> calib -> draw2, stdin
+closed) asserting SCRIPT DONE + SESSION SUMMARY +
+DRAW2 DONE. Also verified interactively in sim: a
+seeded progress file (corner3 complete) resumed, two
+corner1 touches were saved immediately (3/8, 4/8) with
+timestamps, and the next-corner pointer advanced to
+corner2.
+
+## Still needs hardware verification (do NOT assume)
+
+The v42 gate's home anchor line vs the real home pose;
+a deliberately out-of-box native rejection; runtime
+SPEED return values on the real DLL; plus everything
+from the v35-v41 lists (PATH blending, ShowTorque,
+collision Stop, draw2 squareness, TQPROBE pass 2,
+PLANNER MODEL CHECK ratio, session checklist on the
+real bridge).
+
+---
+
 # v41 BUILD NOTES (27 Dec 2026)
 
 Research round 3 + the guided session release. Maysam's

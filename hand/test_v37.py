@@ -422,10 +422,10 @@ def test_send_path_overshoot():
 
 
 def test_version_markers():
-    check(jog_record.VERSION == "v41", "jog_record is v41")
+    check(jog_record.VERSION == "v42", "jog_record is v42")
     cpp = (Path(__file__).resolve().parent.parent /
            "cpp" / "probe.cpp").read_text(encoding="utf-8")
-    check("native probe v41" in cpp, "native banner is v41")
+    check("native probe v42" in cpp, "native banner is v42")
     check("PATH OVERSHOOT" in cpp and "kOvershootUm" in cpp,
           "native overshoot logic present")
 
