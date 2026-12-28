@@ -1,3 +1,48 @@
+# v43 BUILD NOTES (28 Dec 2026)
+
+Built overnight in SIMULATION ONLY after the failed
+27-28 Dec live session. Nothing installed on the laptop,
+no robot motion. Design + root-cause analysis:
+`docs/v43-changes.md` and the v43 report.
+
+Native (cpp/probe.cpp, banner v43, exe 268,800 bytes -
+zig 0.15.2 `zig c++ -target x86-windows-gnu -O2`, PE32
+i386; v42 was 267,264):
+- RefuseZeroLength beside the v42 gate: GOTO / JGOTO /
+  MOVE target / every PATH segment within 0.3mm of the
+  current read-back is REJECTED (v43 guard), no motion
+  called - the error 586 guard.
+- StreamWait: settle min-wait 1.5s + distance/150mm/s
+  (cap 10s) before any SETTLED / SETTLE FAIL verdict;
+  stall watch 4s -> 6s; torque trip regime-gated
+  (TRAVEL: S > 3x threshold x5 samples; CONTACT: v42
+  rule). Stall / follow / error-201 ungated.
+
+Python (hand/jog_record.py VERSION v43):
+- hand/tip_frame.py: pencil-tip offset model solved
+  from the zero/1cm pair (observable part exact,
+  |d| >= 66.52mm; adopted d = (-64.9, -35.0, +6.0)mm,
+  |d| = 74 prior), tip_ik (fixed-point, < 0.002mm),
+  segment_tip_path (bisection on measured bow,
+  0.4mm tolerance), SheetModel from the user's data.
+- `sgoto` (sheet-frame tip move at pitch -113 deg),
+  `tippos`, RESIDUAL print after every absolute move,
+  zero-length refusal, home-pitch warning on gotoxyz,
+  draw2 TIP MODE when a v43 calib + saved tool_offset
+  are present (legacy draw otherwise unchanged).
+- smart.CollisionWatch: travel_regime gating mirror.
+- sim_bridge: zero-length GOTO/JGOTO refusal mirror.
+
+Validation: test_v43 all pass; test_smart + v35..v42
+green (pins bumped); tests/test_bridge.py green;
+tests/test_api.py fails on `import cv2` (pre-existing
+env gap, untouched). Monte Carlo (2000 placements x2
+modes, 500 draws): method NEW p95 0.89mm vs OLD p95
+16.4mm; zero undetected >2mm; draws max deviation p95
+0.39mm. 10/10 unattended sim rehearsals clean.
+
+---
+
 # v42 BUILD NOTES (27 Dec 2026)
 
 Commissioned after the first live calib session (three

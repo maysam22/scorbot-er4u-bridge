@@ -181,7 +181,7 @@ def test_live_re():
 def test_native_markers():
     cpp = (Path(__file__).resolve().parent.parent /
            "cpp" / "probe.cpp").read_text(encoding="utf-8")
-    check("native probe v42" in cpp, "native banner is v42")
+    check("native probe v43" in cpp, "native banner is v43")
     check('"?ShowTorque@@YAHEP6AXPAX@Z@Z"' in cpp,
           "ShowTorque resolved by its real mangled name")
     check("showTorque((unsigned char)'A'" in cpp,
@@ -339,7 +339,7 @@ def test_sim_script_unattended():
 
 
 def test_version_markers():
-    check(jog_record.VERSION == "v42", "jog_record is v42")
+    check(jog_record.VERSION == "v43", "jog_record is v43")
 
 
 def main():

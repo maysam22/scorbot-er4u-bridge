@@ -49,11 +49,11 @@ JOINTS8 = [0, -7500, 84000, 37000, 0, 0, 0, 0]
 
 def test_version_and_native_markers():
     print("test_v42: version + native markers")
-    check(jog_record.VERSION == "v42", "jog_record is v42")
+    check(jog_record.VERSION == "v43", "jog_record is v43")
     cpp = (Path(__file__).resolve().parent.parent /
            "cpp" / "probe.cpp").read_text(encoding="utf-8",
                                           errors="replace")
-    check("native probe v42" in cpp, "native banner is v42")
+    check("native probe v43" in cpp, "native banner is v43")
     check("StrictLong" in cpp, "native strict parser exists")
     check("atol(" not in cpp and "atoi(" not in cpp,
           "no atol(/atoi( calls remain in probe.cpp")

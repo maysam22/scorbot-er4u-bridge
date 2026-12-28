@@ -1,4 +1,39 @@
-// SCORBOT-ER 4u USBC.dll native C++ probe v42 (bridge-jog:
+// SCORBOT-ER 4u USBC.dll native C++ probe v43 (bridge-jog:
+// native probe v43
+// v43 (28 Dec 2026, built overnight in simulation after
+// the failed 27-28 Dec live session; see
+// docs/v43-changes.md): session-integrity guards, each
+// mapped to a real session death that night.
+// (1) ZERO-LENGTH refusal: RefuseZeroLength() runs beside
+// the v42 gate for GOTO / JGOTO / MOVE(computed target) /
+// PATH (every consecutive pair incl. current->first): a
+// target within 0.3mm of the current read-back is
+// REJECTED ... (v43 guard) and NO motion is called - a
+// zero-length MoveLinear is what raised DLL error 586
+// "Invalid motion duration" and ended the session twice
+// (a small move can execute LATE, so a blind re-issue
+// lands on an arm that is already at the target).
+// (2) SETTLE minimum wait: StreamWait cannot declare
+// SETTLED or SETTLE FAIL before minWait = 1.5s +
+// distance/150mm/s (cap 10s) has elapsed - at speed 50 a
+// long move creeps ~0.3mm for seconds (start lag) and the
+// v42 detector false-fired SETTLE FAIL on an arm that had
+// barely started. The stall watch threshold rises 4s ->
+// 6s for the same reason (the 27 Dec genuine freeze is
+// still caught, 2s later; a slow start no longer trips
+// it). SETTLE FAIL remains report-only: nothing anywhere
+// auto-retries a move.
+// (3) TORQUE regime gating: the torque-spike trip is a
+// CONTACT detector, but its baseline is captured at rest;
+// in-motion gravity/inertia loads on long fast travel
+// crossed it mid-air on 27 Dec (S=65 vs threshold 50 at
+// Z=420, J2 PE -64, error 201 followed). In TRAVEL
+// regime (move > 30mm AND session speed > 30%) the trip
+// now needs S > 3x threshold sustained for 5 samples;
+// in CONTACT regime (short or slow moves - drawing,
+// touches) the v42 rule (3 samples over threshold) is
+// unchanged. The stall, follow-error and error-201
+// watches are NOT gated in any regime.
 // v42 (27 Dec 2026, commissioned after the first live
 // calib session): the converged Copilot/ChatGPT review
 // findings, fixed natively. (1) ONE mandatory motion-
@@ -428,6 +463,10 @@ static char g_collisionInfo[256] = "";
 static bool g_torqueBaselineValid = false;
 static double g_torqueMedian = 0.0;
 static double g_torqueThreshold = 0.0;
+// v43: current session speed percent (launch arg, kept
+// current by the SPEED command) - StreamWait's torque
+// regime gate reads it.
+static int g_speedPct = 100;
 
 static double TorqueScalar() {
     double s = 0.0;
@@ -1315,6 +1354,16 @@ static bool StreamWait(GetCurrentPositionFn getPos,
     DWORD lastMoveTick = startTick;
     bool haveStallPos = false;
     int torqueSpikeRun = 0;
+    // v43: settle minimum wait + torque regime. The first
+    // poll's distance-to-target sets both: minWaitMs =
+    // 1.5s + distance/(150mm/s), capped at 10s (no settle
+    // verdict of either kind before it - see the header);
+    // travelRegime (long move at session speed > 30%)
+    // raises the torque trip bar (see the torque block).
+    double startDistUm = -1.0;
+    DWORD minWaitMs = 1500;
+    bool travelRegime = false;
+    bool regimePrinted = false;
     // v39: GetMotionStatus settle witness - how long MS has
     // continuously reported "moving" while the encoders
     // already look settled at the target (0 = not holding).
@@ -1381,6 +1430,27 @@ static bool StreamWait(GetCurrentPositionFn getPos,
         if (closest < 0 || (long)distUm < closest)
             closest = (long)distUm;
         if (closestOut) *closestOut = closest;
+        // v43: first poll fixes the wait's distance scale.
+        if (startDistUm < 0.0) {
+            startDistUm = distUm;
+            double mw = 1500.0 + distUm / 150.0;
+            if (mw > 10000.0) mw = 10000.0;
+            minWaitMs = (DWORD)mw;
+            travelRegime = (distUm > 30000.0 &&
+                            g_speedPct > 30);
+        }
+        if (!regimePrinted && passUm == 0) {
+            regimePrinted = true;
+            printf("[guard] %s: settle min-wait %.1fs "
+                   "(move %.1fmm); torque watch in %s "
+                   "regime.\n",
+                   label, minWaitMs / 1000.0,
+                   startDistUm / 1000.0,
+                   travelRegime ? "TRAVEL (trip needs "
+                   "S > 3x threshold x5 samples)"
+                                : "CONTACT (v42 rule)");
+            fflush(stdout);
+        }
         // v37: track the distance trend for the pass-through
         // "stops decreasing" trigger (50um hysteresis so
         // encoder noise does not count as rising).
@@ -1476,12 +1546,27 @@ static bool StreamWait(GetCurrentPositionFn getPos,
         // torque spike (needs the armed baseline)
         if (g_torqueBaselineValid && g_torqueUpdates > 0) {
             double s = TorqueScalar();
-            if (s > g_torqueThreshold) {
-                if (++torqueSpikeRun >= 3) {
-                    char detail[128];
+            // v43 regime gating (header note 3): the
+            // baseline is captured AT REST, so on long
+            // fast travel the in-motion load alone crossed
+            // it mid-air on 27 Dec (S=65 vs 50 at Z=420).
+            // TRAVEL regime: trip needs S > 3x threshold
+            // sustained 5 samples. CONTACT regime (short /
+            // slow moves: drawing, touches): v42 rule.
+            // Stall / follow / error-201 are never gated.
+            double effThreshold = travelRegime
+                ? 3.0 * g_torqueThreshold
+                : g_torqueThreshold;
+            int needRun = travelRegime ? 5 : 3;
+            if (s > effThreshold) {
+                if (++torqueSpikeRun >= needRun) {
+                    char detail[160];
                     snprintf(detail, sizeof(detail),
-                             "S=%.0f threshold=%.0f",
-                             s, g_torqueThreshold);
+                             "S=%.0f threshold=%.0f "
+                             "(%s regime)",
+                             s, effThreshold,
+                             travelRegime ? "travel"
+                                          : "contact");
                     TripCollision("torque", detail);
                     return false;
                 }
@@ -1530,8 +1615,11 @@ static bool StreamWait(GetCurrentPositionFn getPos,
                 TripCollision("follow", detail);
                 return false;
             }
-            // stall
-            if (now - lastMoveTick >= 4000 && distUm > 10000.0) {
+            // stall (v43: 4s -> 6s; the worst observed
+            // start lag is ~3s at speed 50, so 4s could
+            // false-trip a slow-starting move - the 27 Dec
+            // genuine freeze is still caught, 2s later)
+            if (now - lastMoveTick >= 6000 && distUm > 10000.0) {
                 char detail[128];
                 snprintf(detail, sizeof(detail),
                          "no motion for %lums at dist %.1fmm",
@@ -1608,6 +1696,11 @@ static bool StreamWait(GetCurrentPositionFn getPos,
             if (d > tol) stable = false;
         }
         stablePolls = stable ? stablePolls + 1 : 0;
+        // v43: no settle verdict (SETTLED or SETTLE FAIL)
+        // before the minimum wait - a slow-starting move
+        // must not be judged while it has barely begun
+        // (the 00:03 speed-50 false SETTLE FAIL on 28 Dec).
+        if (now - startTick < minWaitMs) stablePolls = 0;
         for (int i = 0; i < 5; i++) prev[i] = c[i];
         havePrev = true;
 
@@ -1844,6 +1937,39 @@ static bool ValidateTarget(const long target5[5],
     return true;
 }
 
+// ----------------------------------------------------------------
+// v43 zero-length guard: refuse a motion whose target is
+// within 0.3mm (XYZ) of the CURRENT read-back position.
+// A zero-length MoveLinear raised DLL error 586
+// ("Invalid motion duration") and ended the live session
+// twice on 27-28 Dec 2026: a small move can execute LATE,
+// so when the operator (or a script) re-issues it, the arm
+// is already at the target and the repeated move has zero
+// duration. The Python layer refuses the same case; this
+// is the native copy, beside the v42 gate, so no caller
+// can bypass it. Returns true when the move may proceed.
+// ----------------------------------------------------------------
+static bool RefuseZeroLength(GetCurrentPositionFn getPos,
+                             const long target5[5],
+                             const char *what) {
+    long cur[5];
+    ReadPosition5(getPos, cur);
+    double dx = (double)(target5[0] - cur[0]);
+    double dy = (double)(target5[1] - cur[1]);
+    double dz = (double)(target5[2] - cur[2]);
+    double distUm = sqrt(dx * dx + dy * dy + dz * dz);
+    if (distUm < 300.0) {
+        printf("REJECTED %s (v43 guard): target is %.2fmm "
+               "from the current position - a zero-length "
+               "move risks DLL error 586 ('Invalid motion "
+               "duration'); NO motion called.\n",
+               what, distUm / 1000.0);
+        fflush(stdout);
+        return false;
+    }
+    return true;
+}
+
 // v22 bridge-arm: Home first (only 561 tolerated), READY,
 // then stdin MOVE/OPEN/CLOSE/STATUS/QUIT. Returns false if
 // setup fails or a non-561 error aborts the session.
@@ -1866,6 +1992,7 @@ static bool ValidateTarget(const long target5[5],
 // still in progress (error 911).
 static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                           bool jogMode, int homeSpeedPercent) {
+    g_speedPct = speedPercent;   // v43: torque regime gate
     ControlFn control = (ControlFn)GetProcAddress(
         dll, "?Control@@YAHEH@Z");
     SpeedFn speed = (SpeedFn)GetProcAddress(dll, "?Speed@@YAHEJ@Z");
@@ -2524,6 +2651,7 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                 printf("WARNING: %ld after SPEED tolerated.\n",
                        (long)g_lastErrorCode);
             speedPercent = (int)nL;
+            g_speedPct = speedPercent;   // v43
             printf("SPEED set to %d%% (v42 runtime change; "
                    "no re-home needed).\n", speedPercent);
             fflush(stdout);
@@ -2611,6 +2739,12 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             // must pass the same box as every absolute move,
             // BEFORE MoveLinear is called.
             if (!ValidateTarget(target, "MOVE")) {
+                PrintPositionArray3(dll);
+                continue;
+            }
+            // v43: a sub-0.3mm relative move is the same
+            // zero-length case as an absolute one.
+            if (!RefuseZeroLength(getPos, target, "MOVE")) {
                 PrintPositionArray3(dll);
                 continue;
             }
@@ -2804,6 +2938,11 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                     PrintPositionArray3(dll);
                     continue;
                 }
+                if (!RefuseZeroLength(getPos, target5,
+                                      "GOTO")) {
+                    PrintPositionArray3(dll);
+                    continue;
+                }
             }
             printf("GOTO %ld %ld %ld %ld %ld (absolute, "
                    "%d%% speed)\n",
@@ -2933,6 +3072,11 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
             {
                 long target5[5] = {gx, gy, gz, gpitch, groll};
                 if (!ValidateTarget(target5, "JGOTO")) {
+                    PrintPositionArray3(dll);
+                    continue;
+                }
+                if (!RefuseZeroLength(getPos, target5,
+                                      "JGOTO")) {
                     PrintPositionArray3(dll);
                     continue;
                 }
@@ -3142,6 +3286,36 @@ static bool BridgeArmLoop(HMODULE dll, int speedPercent,
                     fflush(stdout);
                     okPts = false;
                     break;
+                }
+            }
+            if (!okPts) continue;
+            // v43: no zero-length segment anywhere in the
+            // path - current->first or point->point under
+            // 0.3mm is the same error-586 case as a
+            // zero-length GOTO.
+            {
+                long prev5[5];
+                ReadPosition5(getPos, prev5);
+                for (int i = 0; i < nPts && okPts; i++) {
+                    double dx = (double)(pts[i][0] - prev5[0]);
+                    double dy = (double)(pts[i][1] - prev5[1]);
+                    double dz = (double)(pts[i][2] - prev5[2]);
+                    double segUm = sqrt(dx * dx + dy * dy +
+                                        dz * dz);
+                    if (segUm < 300.0) {
+                        printf("REJECTED PATH (v43 guard): "
+                               "point %d is %.2fmm from the "
+                               "previous point - a "
+                               "zero-length segment risks "
+                               "DLL error 586; PATH NOT "
+                               "run.\n",
+                               i + 1, segUm / 1000.0);
+                        fflush(stdout);
+                        okPts = false;
+                        break;
+                    }
+                    for (int k = 0; k < 5; k++)
+                        prev5[k] = pts[i][k];
                 }
             }
             if (!okPts) continue;
@@ -3502,7 +3676,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("SCORBOT USBC.dll native probe v42, mode=%s (sMode=%d)\n",
+    printf("SCORBOT USBC.dll native probe v43, mode=%s (sMode=%d)\n",
            modeName, mode);
     if (bridgeRecord) {
         printf("BRIDGE-RECORD: read-only point recorder. "

@@ -174,6 +174,13 @@ class SimBridge:
         self._pos[:5] = list(target5[:5])
         self.positions.put(list(self._pos))
 
+    def _zero_length(self, target5):
+        """v43 guard mirror: True when the target is within
+        0.3mm (XYZ, um inputs) of the sim's current pose."""
+        d2 = sum((target5[i] - self._pos[i]) ** 2
+                 for i in range(3))
+        return d2 < 300 ** 2
+
     # -- JogBridge protocol ---------------------------------------
     def send(self, command):
         if not self._alive:
@@ -195,13 +202,25 @@ class SimBridge:
             self._animate(target, self.speed)
         elif cmd == "GOTO":
             target = [int(v) for v in parts[1:6]]
-            self._animate(target, self.speed)
+            if self._zero_length(target):
+                print("REJECTED GOTO (v43 guard): target "
+                      "within 0.3mm of the current position "
+                      "- zero-length move (sim).", flush=True)
+                self.positions.put(list(self._pos))
+            else:
+                self._animate(target, self.speed)
         elif cmd == "JGOTO":
             # v39: joint-space travel - the sim model moves
             # the TCP the same way (no joint model), only
             # the arrival matters here.
             target = [int(v) for v in parts[1:6]]
-            self._animate(target, self.speed)
+            if self._zero_length(target):
+                print("REJECTED JGOTO (v43 guard): target "
+                      "within 0.3mm of the current position "
+                      "- zero-length move (sim).", flush=True)
+                self.positions.put(list(self._pos))
+            else:
+                self._animate(target, self.speed)
         elif cmd == "JTEACH":
             # v40: joint teach read-back - FK of the taught
             # joints (the verified DH model) is exactly what

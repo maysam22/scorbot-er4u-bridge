@@ -53,11 +53,11 @@ HOME5 = [169030, 0, 504328, -63548, 0]
 
 def test_version_and_native_markers():
     print("test_v41: version + native markers")
-    check(jog_record.VERSION == "v42", "jog_record is v42")
+    check(jog_record.VERSION == "v43", "jog_record is v43")
     cpp = (Path(__file__).resolve().parent.parent /
            "cpp" / "probe.cpp").read_text(encoding="utf-8",
                                           errors="replace")
-    check("native probe v42" in cpp, "native banner is v42")
+    check("native probe v43" in cpp, "native banner is v43")
     check("TQPROBE pass 2" in cpp and "1500" in cpp,
           "native TQPROBE has the 1500ms second dwell pass")
     check("kDwells" in cpp, "native TQPROBE dwell table")

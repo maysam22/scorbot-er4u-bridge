@@ -682,9 +682,11 @@ class CollisionWatch:
 
     def __init__(self, baseline=None, need=3, grow_mm=5.0,
                  grow_window_s=2.0, far_mm=30.0, grace_s=3.0,
-                 stall_s=4.0, stall_far_mm=10.0):
+                 stall_s=4.0, stall_far_mm=10.0,
+                 travel_need=5):
         self.baseline = baseline
         self.need = need
+        self.travel_need = travel_need   # v43: travel regime
         self.grow_mm = grow_mm
         self.grow_window_s = grow_window_s
         self.far_mm = far_mm
@@ -714,15 +716,30 @@ class CollisionWatch:
             return self.tripped
 
         # detector 1: torque spike
+        # v43 regime gating (mirrors probe.cpp): a sample
+        # flagged travel_regime (long move at session speed
+        # > 30%) needs `travel_need` consecutive samples
+        # over 3x the at-rest threshold - in-motion loads
+        # crossed the plain threshold mid-air on 27 Dec
+        # (S=65 vs 50 at Z=420). Contact regime (default)
+        # keeps the v42 rule.
         tq = sample.get("torque")
         if self.baseline is not None and tq is not None:
-            if self.baseline.is_spike(tq):
+            if sample.get("travel_regime"):
+                eff_thr = 3.0 * self.baseline.threshold
+                need = self.travel_need
+                is_spike = tq > eff_thr
+            else:
+                eff_thr = self.baseline.threshold
+                need = self.need
+                is_spike = self.baseline.is_spike(tq)
+            if is_spike:
                 self._spike_run += 1
-                if self._spike_run >= self.need:
+                if self._spike_run >= need:
                     self.tripped = (
                         "torque",
-                        f"S={tq:.0f} > thr={self.baseline.threshold:.0f} "
-                        f"for {self.need} samples")
+                        f"S={tq:.0f} > thr={eff_thr:.0f} "
+                        f"for {need} samples")
                     return self.tripped
             else:
                 self._spike_run = 0

@@ -265,6 +265,7 @@ v39: the research-driven upgrade (docs/v39-research.md):
 
 import argparse
 import json
+import math
 import os
 import queue
 import re
@@ -279,6 +280,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from record_points import NAME_RE, load_library, save_library  # noqa: E402
 import smart  # noqa: E402  (v35: sheet frame / calib / paths)
 import smart_kinematics as kin  # noqa: E402  (v39: FK/IK)
+import tip_frame  # noqa: E402  (v43: pencil-tip frame model)
 from sim_bridge import SimBridge  # noqa: E402  (v38 --sim)
 
 # v36: pipe-safe output. When stdout is a pipe (SSH session,
@@ -292,7 +294,7 @@ for _stream in (sys.stdout, sys.stderr):
     except (AttributeError, ValueError, OSError):
         pass
 
-VERSION = "v42"
+VERSION = "v43"
 DEFAULT_PROBE = r"C:\Intelitek\SCORBASE\BIN\probe.exe"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LIBRARY = PACKAGE_ROOT / "points_library.json"
@@ -375,6 +377,15 @@ Commands / فرمان‌ها:
            (v42: ONE smooth absolute MoveLinear to X Y Z
            in mm, pitch/roll held; through the safety box
            and the native gate - no staircase of jog steps)
+  sgoto 100 50  رفتن نوک مداد به مختصات ورق (میلی‌متر از
+           گوشه ۱) (v43: move the PENCIL TIP to sheet
+           coordinates s/w in mm from true corner1, at the
+           drawing pitch -113 deg, tip-frame IK; optional
+           third number = absolute tip Z in mm, otherwise
+           the tip keeps its current height)
+  tippos   موقعیت نوک مداد (current PENCIL TIP position
+           from the v43 tip-frame model - the TCP print is
+           ~74mm away from the tip)
   speed 50  سرعت جلسه (v42: runtime speed 1-100 percent;
            no restart and NO re-home needed)
   jgoto near1  رفتن مفصلی به نقطه (joint-interpolated
@@ -924,6 +935,73 @@ def goto_target_ok(start5, xyz_um):
     if abs(xyz_um[4] - start5[4]) > GOTO_ROLL_DELTA_MDEG:
         return False
     return True
+
+
+# ----------------------------------------------------------------
+# v43 session-integrity guards (each maps to a real session
+# death on 27-28 Dec 2026; see docs/v43-changes.md):
+#  * ZERO-LENGTH refusal: a GOTO/gotoxyz whose target is
+#    within 0.3mm of the CURRENT read-back is refused BEFORE
+#    sending - a zero-length MoveLinear is what produced
+#    error 586 "Invalid motion duration" and killed the
+#    session twice (the first issue of a small move can
+#    execute LATE, so a blind re-issue lands on an arm that
+#    is already there). The native probe v43 gate enforces
+#    the same rule below this layer.
+#  * RESIDUAL print: after every settled absolute move the
+#    target-vs-final-read-back residual is printed in mm,
+#    so a swallowed or late move is VISIBLE, never silent.
+#    On SETTLE FAIL nothing is retried automatically -
+#    the residual is reported and the operator decides.
+#  * PITCH CONTEXT: after homing the arm sits at the home
+#    pitch (-63.55 deg) and gotoxyz holds whatever pitch is
+#    current; until a pitch-setting command (goto a saved
+#    point, pitch, sgoto) runs, gotoxyz prints an explicit
+#    warning instead of silently travelling at home pitch
+#    (the 23:59 wrong-pitch descent on 27 Dec).
+# ----------------------------------------------------------------
+ZERO_LENGTH_MIN_MM = 0.3
+DRAW_PITCH_MDEG = -113000   # v43: pencil-vertical pitch
+
+
+def pose_distance_mm(a5, b5):
+    """3D XYZ distance (mm) between two um/mdeg poses."""
+    return math.sqrt(sum(((a5[i] - b5[i]) / 1000.0) ** 2
+                         for i in range(3)))
+
+
+def refuse_zero_length(current5, target5, what):
+    """True (and a printed refusal) when target5 is within
+    ZERO_LENGTH_MIN_MM of the current read-back pose."""
+    if current5 is None or target5 is None:
+        return False
+    d = pose_distance_mm(current5, target5)
+    if d < ZERO_LENGTH_MIN_MM:
+        print(f"REFUSED {what} (v43 guard): target is "
+              f"{d:.2f}mm from the current position - a "
+              f"zero-length move risks DLL error 586 "
+              f"('Invalid motion duration') and would end "
+              f"the session. NOT sent. (The arm may already "
+              f"be there - a previous small move can execute "
+              f"late; check 'pos' first.)")
+        print("رد شد: هدف تقریباً همان جای فعلی است؛ "
+              "حرکت نفرستادم.")
+        return True
+    return False
+
+
+def print_residual(target5, final5, what):
+    """Print the explicit target-vs-read-back residual
+    (mm) after a settled move; returns |residual| in mm."""
+    if target5 is None or final5 is None:
+        return None
+    d = [((final5[i] - target5[i]) / 1000.0)
+         for i in range(3)]
+    mag = math.sqrt(sum(v * v for v in d))
+    print(f"RESIDUAL {what}: dX={d[0]:+.2f} dY={d[1]:+.2f} "
+          f"dZ={d[2]:+.2f} |d|={mag:.2f}mm "
+          f"(final read-back vs target)")
+    return mag
 
 
 def settle_failed(bridge):
@@ -1673,7 +1751,7 @@ GOTOXYZ_RE = re.compile(
     r"\s+(-?\d+(?:\.\d+)?)$")
 
 
-def do_gotoxyz(bridge, start5, text):
+def do_gotoxyz(bridge, start5, text, pitch_known=True):
     """v42 `gotoxyz X Y Z` (mm, absolute DLL frame).
 
     ONE absolute GOTO - a single smooth MoveLinear at the
@@ -1681,11 +1759,17 @@ def do_gotoxyz(bridge, start5, text):
     steps (the v41 way of crossing the sheet: six 30mm
     MOVE steps, each with its own accel/decel). Pitch and
     roll are held at the current pose. The target passes
-    the Python safety box here and the native v42 gate in
+    the Python safety box here and the native gate in
     probe.exe before any motion. Returns the settled
     position (array3 list) or None on any failure; the
     caller keeps the session alive on None except when the
     bridge itself died.
+
+    v43: zero-length refusal (error 586 guard), an explicit
+    RESIDUAL print after the move, and - when pitch_known
+    is False (no pitch-setting command since homing) - a
+    loud warning that the arm will travel at the HOME pitch
+    (-63.55 deg), because gotoxyz holds the current pitch.
     """
     match = GOTOXYZ_RE.match(text)
     if not match:
@@ -1706,6 +1790,17 @@ def do_gotoxyz(bridge, start5, text):
               "GOTO box around the start position; NOT sent.")
         print("هدف بیرون جعبه امن است؛ حرکت نفرستادم.")
         return None
+    if refuse_zero_length(current, target, "gotoxyz"):
+        return None
+    if not pitch_known:
+        print("WARNING (v43): no pitch has been set since "
+              "homing - gotoxyz holds the CURRENT pitch, "
+              f"which is the home pitch "
+              f"({current[3] / 1000:.2f} deg), NOT the "
+              f"drawing pitch (-113.00 deg). The pencil "
+              f"will travel at that pitch. Use 'goto "
+              f"<point>' or 'sgoto' first if that is wrong.")
+        print("هشدار: پیچ هنوز روی پیچ خانه است.")
     bridge._drain(bridge.positions)
     settle_failed(bridge)  # clear stale failures
     if not bridge.send(
@@ -1719,9 +1814,119 @@ def do_gotoxyz(bridge, start5, text):
     if settle_failed(bridge):
         print("WARNING: SETTLE FAIL - the robot did NOT "
               "reach the gotoxyz target; the position below "
-              "is where it actually stopped.")
+              "is where it actually stopped. Nothing was "
+              "retried automatically (v43).")
         print("هشدار: ربات به هدف نرسید.")
     print(f"Position: {fmt_mm(position)} (gotoxyz)")
+    print_residual(target, position, "gotoxyz")
+    return position
+
+
+SGOTO_RE = re.compile(
+    r"^sgoto\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)"
+    r"(?:\s+(-?\d+(?:\.\d+)?))?\s*$")
+
+
+def current_tip(bridge, offset_d):
+    """Current pencil-tip position (mm) + the IK joints
+    behind it, from the bridge's current TCP read-back.
+    Returns (tip_xyz, joints) or (None, None)."""
+    current = bridge.current_position()
+    if current is None:
+        return None, None
+    joints = kin.ik(current[0] / 1000.0, current[1] / 1000.0,
+                    current[2] / 1000.0, current[3] / 1000.0,
+                    current[4] / 1000.0)
+    if joints is None:
+        return None, None
+    return tip_frame.tip_fk(joints, offset_d), joints
+
+
+def do_tippos(bridge, offset_d):
+    """v43 `tippos`: print the current PENCIL TIP position
+    (the point that draws), computed from the read-back TCP
+    through the tip-frame model - the TCP print alone is
+    ~74mm away from the tip, which is exactly the confusion
+    that cost the 27 Dec evening."""
+    tip, _joints = current_tip(bridge, offset_d)
+    if tip is None:
+        print("ERROR: tippos could not read/solve the "
+              "current position.")
+        return None
+    print(f"Tip: X={tip[0]:.1f} Y={tip[1]:.1f} "
+          f"Z={tip[2]:.1f} mm (pencil tip, v43 model)")
+    return tip
+
+
+def do_sgoto(bridge, start5, text, offset_d, sheet=None):
+    """v43 `sgoto <s_mm> <w_mm> [tip_z_mm]`: move the
+    PENCIL TIP to sheet coordinates (s along the 297mm
+    axis, w along the 210mm axis, origin at true corner1 -
+    tip_frame.SheetModel). The bridge is sent the TCP
+    target that puts the TIP on the sheet point, solved by
+    tip-frame IK at the drawing pitch (-113.0 deg, pencil
+    vertical) - the compensation the 27 Dec cross tests
+    proved necessary. Without tip_z the tip keeps its
+    current height (a planar move, like the cross tests).
+    Returns the settled TCP position or None."""
+    match = SGOTO_RE.match(text)
+    if not match:
+        print("ERROR: use 'sgoto <s_mm> <w_mm> "
+              "[tip_z_mm]', e.g. sgoto 100 50 (sheet mm "
+              "from corner1; tip height kept).")
+        return None
+    if sheet is None:
+        sheet = tip_frame.SheetModel()
+    s_mm = float(match.group(1))
+    w_mm = float(match.group(2))
+    tip_now, joints_ref = current_tip(bridge, offset_d)
+    if tip_now is None:
+        print("ERROR: sgoto could not read the current "
+              "position; not sent.")
+        return None
+    cx, cy = sheet.to_controller(s_mm, w_mm)
+    tip_target = (cx, cy, float(match.group(3))
+                  if match.group(3) is not None
+                  else tip_now[2])
+    solved = tip_frame.tip_ik(
+        tip_target, tip_frame.DRAW_PITCH_DEG, 0.0, offset_d,
+        reference=joints_ref)
+    if solved is None:
+        print("ERROR: sgoto target is unreachable for the "
+              "tip (IK has no solution); NOT sent.")
+        return None
+    _joints, tool_mm = solved
+    current = bridge.current_position()
+    target = [int(round(v * 1000)) for v in tool_mm]
+    target += [DRAW_PITCH_MDEG, 0]
+    if not goto_target_ok(start5, target):
+        print("ERROR: sgoto TCP target is outside the safe "
+              "GOTO box; NOT sent.")
+        return None
+    if refuse_zero_length(current, target, "sgoto"):
+        return None
+    bridge._drain(bridge.positions)
+    settle_failed(bridge)  # clear stale failures
+    if not bridge.send(
+            f"GOTO {target[0]} {target[1]} {target[2]} "
+            f"{target[3]} {target[4]}"):
+        return None
+    position = bridge.wait_position(GOTO_REPLY_TIMEOUT)
+    if position is None:
+        print("ERROR: no position reply after sgoto.")
+        return None
+    if settle_failed(bridge):
+        print("WARNING: SETTLE FAIL - the robot did NOT "
+              "reach the sgoto target. Nothing was retried "
+              "automatically (v43).")
+    print(f"Position: {fmt_mm(position)} (sgoto TCP)")
+    print_residual(target, position, "sgoto TCP")
+    tip_final, _j = current_tip(bridge, offset_d)
+    if tip_final is not None:
+        d = math.dist(tip_final, tip_target)
+        print(f"RESIDUAL sgoto TIP: |d|={d:.2f}mm "
+              f"(tip read-back vs sheet target "
+              f"s={s_mm:.1f} w={w_mm:.1f})")
     return position
 
 
@@ -1813,6 +2018,29 @@ def finish_calibration(bridge, touches, points, library_path,
         [c[3] for c in corners_um],
         [c[4] for c in corners_um],
         center_measured_mm=center_mm)
+    # v43: also fit the frame in TIP space. Each touch
+    # stored the joints behind it, so the tip position of
+    # every corner follows from the tip-frame model; draw2
+    # uses these corners (plus a hardware-saved offset) to
+    # draw where the TIP was taught, not where the TCP was.
+    # Skipped in sim: the fake bridge's MARK joints are
+    # synthetic and do not describe a real tip.
+    if not getattr(bridge, "is_sim", False):
+        try:
+            d_off, _src = tip_frame.load_offset(sim=False)
+            tip_corners = []
+            for name, _desc in CALIB_CORNERS:
+                _xyz, joints = averaged[name]
+                j5 = [v / 1000.0 for v in joints[:5]]
+                j5 += [0.0] * (5 - len(j5))
+                tip_corners.append(
+                    list(tip_frame.tip_fk(j5, d_off)))
+            calib["tip_corners_mm"] = tip_corners
+            print("Tip-frame corners (v43) recorded with "
+                  "the calibration.")
+        except Exception as exc:
+            print(f"WARNING: tip corners not recorded "
+                  f"({exc}); draw2 will use the TCP frame.")
     smart.save_calibration(CALIBRATION_FILE, calib)
     frame = smart.frame_from_calibration(calib)
     print(f"CALIBRATION SAVED: sheet {frame['width_mm']:.0f} x "
@@ -2253,6 +2481,126 @@ def draw2_calibrated(bridge, args, draw_speed,
               f"using {capped_speed}% instead of "
               f"{draw_speed}%.")
         draw_speed = capped_speed
+    # v43 TIP MODE: when the calibration carries tip-frame
+    # corners (recorded by a v43 calib) AND a hardware-
+    # saved tool offset exists, rebuild the whole draw in
+    # TIP space: the square is defined by where the TIP
+    # was taught, and every executed point is the TCP
+    # target that puts the TIP there (tip-frame IK), with
+    # the draw sides segmented to <= 6.5 deg of tool-frame
+    # rotation so the mid-side tip bow stays < 0.5mm.
+    # Without both artefacts the v35-v42 TCP-frame draw
+    # runs unchanged (teach-with-tip replay is still exact
+    # for the taught corners themselves).
+    draw_square_tool5 = None     # 5-point tool square
+    preview_lists = None         # tip-space preview inputs
+    tip_d, tip_src = tip_frame.load_offset(
+        sim=getattr(bridge, "is_sim", False))
+    if calib.get("tip_corners_mm") and \
+            "tool_offset" in tip_src:
+        try:
+            frame_tip = smart.build_frame(
+                calib["tip_corners_mm"])
+            travel_t, draw_t, lift_t = \
+                smart.build_square_paths(
+                    frame_tip, calib["mean_pitch_mdeg"],
+                    calib["mean_roll_mdeg"])
+            pitch_deg = calib["mean_pitch_mdeg"] / 1000.0
+            roll_deg = calib["mean_roll_mdeg"] / 1000.0
+
+            def _tool_of(pt_um, ref=None):
+                tip_mm = tuple(v / 1000.0 for v in pt_um[:3])
+                solved = tip_frame.tip_ik(
+                    tip_mm, pitch_deg, roll_deg, tip_d,
+                    reference=ref)
+                return None if solved is None else solved[1]
+
+            draw_tool5_mm = []
+            ref = None
+            for pt in draw_t:
+                tool = _tool_of(pt, ref)
+                if tool is None:
+                    raise ValueError("tip IK failed on a "
+                                     "draw corner")
+                draw_tool5_mm.append(tool)
+                ref = tip_frame.tip_ik(
+                    tuple(v / 1000.0 for v in pt[:3]),
+                    pitch_deg, roll_deg, tip_d)[0]
+            draw_exec_mm = tip_frame.segment_tip_path(
+                [tuple(v / 1000.0 for v in pt[:3])
+                 for pt in draw_t],
+                pitch_deg, roll_deg, tip_d)
+            travel_tool_mm = []
+            for pt in travel_t:
+                tool = _tool_of(pt)
+                if tool is None:
+                    raise ValueError("tip IK failed on "
+                                     "travel")
+                travel_tool_mm.append(tool)
+            lift_tool_mm = []
+            for pt in lift_t:
+                tool = _tool_of(pt)
+                if tool is None:
+                    raise ValueError("tip IK failed on "
+                                     "lift")
+                lift_tool_mm.append(tool)
+
+            def _to_um(tool_mm_list, template):
+                return [[int(round(tool_mm_list[i][0] * 1000)),
+                         int(round(tool_mm_list[i][1] * 1000)),
+                         int(round(tool_mm_list[i][2] * 1000)),
+                         template[i][3], template[i][4]]
+                        for i in range(len(tool_mm_list))]
+
+            passes5, _np = smart.capped_pass_values(
+                draw_t, [0, 3000, 3000, 3000, 0])
+            preview_lists = (frame_tip, travel_t, draw_t,
+                             lift_t, passes5)
+            frame = frame_tip
+            travel = _to_um(travel_tool_mm, travel_t)
+            draw_square_tool5 = _to_um(draw_tool5_mm, draw_t)
+            draw = _to_um(draw_exec_mm, [draw_t[0]] *
+                          len(draw_exec_mm))
+            # pitch/roll of segmented vias: keep the draw
+            # pitch/roll on every generated point.
+            for pt in draw:
+                pt[3] = draw_t[0][3]
+                pt[4] = draw_t[0][4]
+            lift = _to_um(lift_tool_mm, lift_t)
+            lift_points = lift + [travel[0]]
+            travel_passes, _n1 = smart.capped_pass_values(
+                travel, [3000, 0])
+            draw_passes, _n2 = smart.capped_pass_values(
+                draw, [0] + [3000] * (len(draw) - 2) + [0])
+            lift_passes, _n3 = smart.capped_pass_values(
+                lift_points, [3000, 0])
+            capped_speed, caps, limiting = \
+                smart.capped_draw_speed(draw, draw_passes,
+                                        draw_speed)
+            if limiting is not None:
+                draw_speed = capped_speed
+            # pre-flight the tip-mode points too (the
+            # earlier loop checked the TCP-frame paths).
+            for pt in travel + draw_square_tool5 + \
+                    lift_points:
+                ok, reason = kin.check_pose(
+                    pt[0] / 1000.0, pt[1] / 1000.0,
+                    pt[2] / 1000.0, pt[3] / 1000.0,
+                    pt[4] / 1000.0)
+                if not ok:
+                    raise ValueError(
+                        f"tip-mode point unreachable: "
+                        f"{reason}")
+            print(f"DRAW2 TIP MODE (v43): square defined "
+                  f"in TIP space; draw path segmented to "
+                  f"{len(draw)} tool targets (<= "
+                  f"{tip_frame.SEGMENT_MAX_DEG} deg tool "
+                  f"rotation each); offset [{tip_src}].")
+        except (ValueError, TypeError) as exc:
+            print(f"DRAW2 TIP MODE unavailable ({exc}); "
+                  f"using the TCP-frame draw.")
+            draw_square_tool5 = None
+            preview_lists = None
     # v41: full planner-model timing plan (Stack2 decode;
     # UNVERIFIED model - printed so the first hardware
     # sessions can calibrate it against the measured draw
@@ -2282,8 +2630,13 @@ def draw2_calibrated(bridge, args, draw_speed,
             plan_draw_s = None
     except Exception:
         plan_draw_s = None
-    preview = smart.path_preview(frame, travel, draw, lift,
-                                 draw_passes)
+    if preview_lists is not None:
+        _pf, _pt, _pd, _pl, _pp = preview_lists
+        preview = smart.path_preview(_pf, _pt, _pd, _pl,
+                                     _pp)
+    else:
+        preview = smart.path_preview(frame, travel, draw,
+                                     lift, draw_passes)
     try:
         PATH_PREVIEW_FILE.write_text(preview["svg"],
                                      encoding="utf-8")
@@ -2365,9 +2718,14 @@ def draw2_calibrated(bridge, args, draw_speed,
             use_path = False
     # v37: mark the encoder stream here; everything from
     # now to the report is the pen-down drawing window.
+    # v43: in tip mode the sides are the 5-point tool
+    # square (the segmented exec path has extra vias).
+    _sides_src = draw_square_tool5 if \
+        draw_square_tool5 is not None else draw
     sides_mm = [(f"side {i + 1}",
-                 tuple(v / 1000.0 for v in draw[i][:3]),
-                 tuple(v / 1000.0 for v in draw[i + 1][:3]))
+                 tuple(v / 1000.0 for v in _sides_src[i][:3]),
+                 tuple(v / 1000.0
+                       for v in _sides_src[i + 1][:3]))
                 for i in range(4)]
     mark = bridge_live_mark(bridge)
     draw_t0 = time.monotonic()   # v41: measured draw time
@@ -2395,8 +2753,13 @@ def draw2_calibrated(bridge, args, draw_speed,
     if not use_path:
         # Fallback: v34-style settled absolute moves, in the
         # sheet frame: above start, down, corner by corner.
-        sequence = [travel[0], draw[0], draw[1], draw[2],
-                    draw[3], draw[4]]
+        # v43: tip mode falls back through the 5-point tool
+        # square, not the segmented exec list.
+        if draw_square_tool5 is not None:
+            sequence = [travel[0]] + list(draw_square_tool5)
+        else:
+            sequence = [travel[0], draw[0], draw[1], draw[2],
+                        draw[3], draw[4]]
         for pt in sequence:
             bridge._drain(bridge.positions)
             settle_failed(bridge)
@@ -2535,6 +2898,15 @@ def print_self_check(bridge, args, draw_speed, points,
           "runtime 'speed <1-100>'; 'gotoxyz X Y Z' single "
           "smooth move; native motion gate + strict "
           "parsing in probe.exe")
+    print("  v43: tip-frame model (pencil tip != TCP): "
+          "'sgoto <s> <w>' moves the TIP in sheet "
+          "coordinates via tip IK, 'tippos' prints the "
+          "tip; zero-length moves are REFUSED (error 586 "
+          "guard, Python + native); every absolute move "
+          "prints its RESIDUAL; gotoxyz warns while no "
+          "pitch is set (home-pitch trap); native settle "
+          "waits out the start lag and the torque trip is "
+          "regime-gated (travel vs contact)")
     last = "none found"
     try:
         lines = SESSION_LOG.read_text(
@@ -2770,6 +3142,14 @@ def main():
     calib_state = None  # v42: hoisted so the finally block
     # can persist an in-progress calibration on ANY exit.
     session_speed = args.speed  # v42: runtime 'speed' target
+    # v43: pitch context - False until a pitch-setting
+    # command runs (goto a saved point / pitch / sgoto);
+    # gotoxyz warns while it is False (home-pitch trap).
+    pitch_known = False
+    # v43: pencil-tip offset (tip_frame model); a saved
+    # tool_offset file wins over the analytic default.
+    tip_offset_d, tip_offset_src = tip_frame.load_offset(
+        sim=args.sim)
     try:
         if not bridge.wait_ready():
             print(f"ERROR: bridge did not print READY within "
@@ -2788,6 +3168,11 @@ def main():
         # calib_state: {"index", "touches", "stage",
         # "center_target"} - declared before the try (v42).
         print(f"\nREADY. Start position: {fmt_mm(start)}")
+        print(f"Tip offset (v43): d = "
+              f"({tip_offset_d[0]:.1f}, {tip_offset_d[1]:.1f}, "
+              f"{tip_offset_d[2]:.1f})mm, |d| = "
+              f"{math.sqrt(sum(v * v for v in tip_offset_d)):.1f}mm "
+              f"[{tip_offset_src}]")
         print_self_check(bridge, args, draw_speed, points,
                          sim=args.sim)
         print("موقعیت شروع ذخیره شد؛ حد حرکت نسبت به همین نقطه است.")
@@ -2924,11 +3309,29 @@ def main():
                     continue
                 session_speed = new_speed
                 continue
+            if text.startswith("sgoto"):
+                # v43: sheet-frame TIP move (tip-frame IK
+                # at the drawing pitch; sets pitch context).
+                position = do_sgoto(bridge, start5, text,
+                                    tip_offset_d)
+                if position is None:
+                    if not bridge.alive():
+                        break
+                    continue
+                pitch_known = True
+                current_xyz = position[:3]
+                continue
+            if text == "tippos":
+                # v43: where the pencil TIP is (model),
+                # not where the TCP is.
+                do_tippos(bridge, tip_offset_d)
+                continue
             if text.startswith("gotoxyz"):
                 # v42: one smooth absolute MoveLinear to
                 # X Y Z in mm (checked BEFORE 'goto', which
                 # would also prefix-match this command).
-                position = do_gotoxyz(bridge, start5, text)
+                position = do_gotoxyz(bridge, start5, text,
+                                      pitch_known=pitch_known)
                 if position is None:
                     if not bridge.alive():
                         break
@@ -2964,6 +3367,14 @@ def main():
                           "library file may be corrupted - "
                           "check points_library.json.")
                     continue
+                # v43: zero-length refusal (error 586
+                # guard) against a FRESH read-back - a
+                # previous small move may have executed
+                # late and already put the arm there.
+                if refuse_zero_length(
+                        bridge.current_position(), xyz,
+                        f"goto {name}"):
+                    continue
                 bridge._drain(bridge.positions)
                 settle_failed(bridge)  # clear stale failures
                 if not bridge.send(
@@ -2986,6 +3397,7 @@ def main():
                           "outcome is UNKNOWN.")
                     continue
                 current_xyz = position[:3]
+                pitch_known = True   # v43: pitch was set
                 if settle_failed(bridge):
                     print(f"WARNING: SETTLE FAIL - the robot "
                           f"did NOT reach '{name}'; the "
@@ -2998,6 +3410,7 @@ def main():
                 else:
                     print(f"Position: {fmt_mm(position)} "
                           f"(at point '{name}')")
+                print_residual(xyz, position, f"goto {name}")
                 continue
             if text.startswith("jgoto"):
                 # v39: joint-interpolated travel to a saved
@@ -3615,6 +4028,7 @@ def main():
                     if len(position) > 3 else float("nan")
                 print(f"Position: {fmt_mm(position)} "
                       f"Pitch={pitch_deg:.1f} deg")
+                pitch_known = True   # v43: pitch was set
                 continue
 
             match = JOG_RE.match(text.replace(" ", ""))

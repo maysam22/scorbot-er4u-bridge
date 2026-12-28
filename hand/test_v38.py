@@ -383,10 +383,10 @@ def test_self_check():
 
 
 def test_version_markers():
-    check(jog_record.VERSION == "v42", "jog_record is v42")
+    check(jog_record.VERSION == "v43", "jog_record is v43")
     cpp = (Path(__file__).resolve().parent.parent /
            "cpp" / "probe.cpp").read_text(encoding="utf-8")
-    check("native probe v42" in cpp, "native banner is v42")
+    check("native probe v43" in cpp, "native banner is v43")
     check("ptsPass" in cpp, "native per-point pass present")
     check("0.15 / dt" in cpp, "native alpha-beta present")
 
