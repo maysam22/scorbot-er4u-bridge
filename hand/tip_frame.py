@@ -61,9 +61,17 @@ frame (columns: in-plane perp, lateral, tool axis):
 Note what this says: the offset is dominated by the
 in-plane-perpendicular (65mm) and LATERAL (35mm)
 components - NOT by the tool-axis component (6mm) the
-"74mm along the tool" session guess assumed. The large
-lateral component matches the independently observed
-roll-plane lean of the taped pencil.
+"74mm along the tool" session guess assumed. The
+lateral component is a mathematical requirement of the
+pair solve (an in-plane-only solve explodes to
+|d| = 689mm); it is NOT corroborated by the session
+photos - the 27 Dec photo review found the pencil's
+visible lean confined to the pitch plane, with no
+roll-plane lean in the front-on views. The lateral
+term therefore rests on the encoder/ruler data alone,
+and its exact size is sensitive to the assumed dtip
+direction - one more reason the pinning measurement
+below matters.
 
 ONE HARDWARE MEASUREMENT PINS d EXACTLY: record the tip
 on the SAME physical point (a cross) from a second pose

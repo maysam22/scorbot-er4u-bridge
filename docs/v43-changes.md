@@ -25,7 +25,9 @@ cross tests missed by ~9.5-20mm because of it.
   +5.97)mm in the DH end frame - dominated by the
   in-plane-perpendicular (65mm) and LATERAL (35mm)
   components, NOT the tool axis (6mm); the lateral part
-  matches the observed roll-plane pencil lean. The pair
+  is required by the solve but is NOT corroborated by
+  the session photos (photo review: visible lean is
+  pitch-plane only) - see the v43 report S3/S8. The pair
   is exactly consistent iff dtip_z = -0.75mm.
   `lambda` (the unobservable axis component) is pinned
   by ONE future hardware measurement: the same cross
